@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Data — never commit raw datasets
+data/*.csv
+data/*.parquet
+data/*.npz
+data/*.h5
+data/*.hdf5
+data/*.pkl
+data/*.pickle
+
+# Optuna study databases
+*.db
+optuna_studies/
+
+# Results — commit summary CSVs and figures, not raw Optuna outputs
+results/*/optuna_*.pkl
+results/*/trials_*.csv
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# scikit-learn / OpenML cache (auto-downloaded, not versioned)
+scikit_learn_data/
