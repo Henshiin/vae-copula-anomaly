@@ -31,8 +31,6 @@ vae-copula-anomaly/
 ├── data/             # Put dataset CSV files here (not versioned)
 ├── results/          # Output directory created by the runner (not versioned)
 ├── requirements.txt
-├── LICENSE
-├── CITATION.cff
 └── README.md
 ```
 
