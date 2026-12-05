@@ -77,10 +77,10 @@ Downloaded automatically via `sklearn.datasets.fetch_openml` on first run.
 
 | Dataset | OpenML ID |
 |---|---|
-| Annthyroid | 40 |
+| Annthyroid | 40497 |
 | Arrhythmia | 5 |
 | Statlog Satellite | 40900 |
-| Cardiotocography | 1466 |
+| Cardiotocography | ADBench 7_Cardiotocography |
 
 ---
 

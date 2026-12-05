@@ -14,12 +14,29 @@ Sections
 
 Usage
 -----
-Edit the __main__ block at the bottom to select a dataset and output
-directory, then run:
+Run one or more datasets by name (see DATASET_LOADERS), e.g.
 
-    python runner.py
+    python runner.py unsw_backdoor musk census fraud
+    python runner.py musk --quick            # small budget, smoke test
+    python runner.py --list                  # datasets and baselines
+    python runner.py --help                  # all options
+
+With no dataset name, UNSW-NB15 Backdoor is run.
+
+Reproducibility
+---------------
+Every random source is seeded: data splits (loader seed, split_seed), the
+Optuna samplers (OPTUNA_SAMPLER_SEED), the CV folds, the refit seeds and the
+baselines. Deterministic CUDA kernels are requested below; this must happen
+before torch is first imported (via detector).
 """
+import os
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+import hashlib
+import sys
 import time
+import urllib.request
 import warnings
 import numpy as np
 import pandas as pd
@@ -36,9 +53,20 @@ import torch
 from sklearn.decomposition import PCA
 from sklearn.model_selection import train_test_split, StratifiedKFold
 from sklearn.metrics import roc_auc_score, average_precision_score, roc_curve, precision_recall_curve
+from sklearn.preprocessing import StandardScaler
 from scipy.stats import ttest_rel, wilcoxon as scipy_wilcoxon
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# Deterministic kernels. warn_only=True: an op without a deterministic
+# implementation (possible inside third-party baselines) warns instead of
+# raising.
+torch.use_deterministic_algorithms(True, warn_only=True)
+torch.backends.cudnn.benchmark     = False
+torch.backends.cudnn.deterministic = True
+
+# Seed of the Optuna TPE samplers (Stage 1 and Stage 2).
+OPTUNA_SAMPLER_SEED = 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -258,32 +286,18 @@ def safe_cuda_reset():
 # Section 4 — Detector factory
 # ─────────────────────────────────────────────────────────────────────────────
 
-def make_detector(params: dict, mode: str, device=None, verbose=0):
+def make_copula(params: dict, mode: str):
     """
-    Instantiate a TabularVAEDetector from a parameter dictionary.
-
-    The key 'n_pca_components' in params controls PCA before the copula:
-        None  — no PCA (risk of singularity when features > n_inliers)
-        int   — fixed number of components
-        float — explained variance ratio (e.g. 0.95)
-
-    Parameters
-    ----------
-    params : dict
-        Hyperparameter dictionary (as returned by Optuna best_params).
-    mode : str
-        One of 'vae', 'hybrid_gauss', 'hybrid_t', 'hybrid_skew_normal',
-        'hybrid_skew_t'.
-    device : str or None
-    verbose : int
+    Copula instance (unfitted) for a mode, from a parameter dictionary.
 
     Returns
     -------
-    TabularVAEDetector
+    copula_model : SklarCopulaBase or None
+    fit_copula : bool
+    score_mode : {'recon', 'hybrid'}
     """
-    mode   = str(mode).strip().lower()
-    device = device or params.get("device", None)
-    n_pca  = params.get("n_pca_components", None)
+    mode  = str(mode).strip().lower()
+    n_pca = params.get("n_pca_components", None)
 
     if mode == "vae":
         copula_model = None
@@ -332,6 +346,35 @@ def make_detector(params: dict, mode: str, device=None, verbose=0):
 
     else:
         raise ValueError(f"Invalid mode: '{mode}'")
+    return copula_model, fit_copula, score_mode
+
+
+def make_detector(params: dict, mode: str, device=None, verbose=0):
+    """
+    Instantiate a TabularVAEDetector from a parameter dictionary.
+
+    The key 'n_pca_components' in params controls PCA before the copula:
+        None  — no PCA (risk of singularity when features > n_inliers)
+        int   — fixed number of components
+        float — explained variance ratio (e.g. 0.95)
+
+    Parameters
+    ----------
+    params : dict
+        Hyperparameter dictionary (as returned by Optuna best_params).
+    mode : str
+        One of 'vae', 'hybrid_gauss', 'hybrid_t', 'hybrid_skew_normal',
+        'hybrid_skew_t'.
+    device : str or None
+    verbose : int
+
+    Returns
+    -------
+    TabularVAEDetector
+    """
+    mode   = str(mode).strip().lower()
+    device = device or params.get("device", None)
+    copula_model, fit_copula, score_mode = make_copula(params, mode)
 
     width = int(params.get("width", 128))
     enc   = params.get("encoder_layers", (width, width // 2, width // 4))
@@ -357,7 +400,8 @@ def make_detector(params: dict, mode: str, device=None, verbose=0):
         fit_copula       = fit_copula,
         score_mode       = score_mode,
         score_alpha      = float(params.get("score_alpha", 1.0)),
-        score_gate_q     = float(params.get("score_gate_q", 0.70)),
+        score_gate_q     = (None if params.get("score_gate_q", 0.70) is None
+                            else float(params.get("score_gate_q", 0.70))),
         score_gate_steep = float(params.get("score_gate_steep", 5.0)),  # V3-1
         score_use_robust = bool(params.get("score_use_robust", True)),
         random_state     = int(params.get("random_state", 0)),
@@ -370,10 +414,23 @@ def make_detector(params: dict, mode: str, device=None, verbose=0):
 # Section 5 — Cross-validation for Optuna
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Metric optimised by Optuna in both stages: "ap" (average precision, the
+# primary metric of the paper) or "auc" (AUC-ROC, as in the submitted version).
+OBJECTIVE_METRIC = "ap"
+
+
+def _cv_metric(y_true, scores, metric):
+    if metric == "ap":
+        return float(average_precision_score(y_true, scores))
+    if metric == "auc":
+        return float(roc_auc_score(y_true, scores))
+    raise ValueError(f"Unknown objective metric: {metric!r}")
+
+
 def eval_cv_auc(params, mode, X_all, y_all, cv,
                 seed_list=(0, 1, 2), device=None,
                 catch_exceptions=True, min_folds=1,
-                verbose_folds=False):
+                verbose_folds=False, metric="auc"):
     """
     Evaluate a parameter set via stratified cross-validation.
 
@@ -429,7 +486,7 @@ def eval_cv_auc(params, mode, X_all, y_all, cv,
                 det.fit(X_tr_in)
                 parts  = det.decision_parts(X_te)
                 scores = parts["hybrid"] if parts.get("hybrid") is not None else parts["rz"]
-                aucs.append(float(roc_auc_score(y_te, scores)))
+                aucs.append(_cv_metric(y_te, scores, metric))
             except Exception as e:
                 last_err = repr(e)
                 if verbose_folds:
@@ -457,6 +514,81 @@ def eval_cv_auc(params, mode, X_all, y_all, cv,
     std_split = float(np.std(fold_means, ddof=1)) if len(fold_means) > 1 else 0.0
     std_seed  = float(np.mean(fold_seed_stds))
     return mean_auc, std_split, std_seed
+
+
+def build_frozen_vae_cache(vae_base_params, X_all, y_all, cv,
+                           seed_list=(0, 1, 2), device=None):
+    """
+    Train the Stage-1 VAE once per (fold, seed) for the Stage-2 search.
+
+    Stage 2 then refits only the copula and the gate on these frozen VAEs
+    (refit_copula_only), so every copula trial is scored on exactly the
+    same reconstruction residuals, and on the same kind of VAE (Stage-1
+    hyperparameters, β = 1) that the paired refit on the holdout uses.
+
+    Returns
+    -------
+    list of dict
+        One entry per valid fold: {"fold", "X_tr_in", "X_te", "y_te",
+        "dets": {seed: fitted TabularVAEDetector}}.
+    """
+    cache = []
+    for f_idx, (tr_idx, te_idx) in enumerate(cv.split(X_all, y_all)):
+        X_tr_in = X_all[tr_idx][y_all[tr_idx] == 0]
+        X_te, y_te = X_all[te_idx], y_all[te_idx]
+        if X_tr_in.shape[0] == 0 or len(np.unique(y_te)) < 2:
+            continue
+        dets = {}
+        for s in seed_list:
+            p = dict(vae_base_params)
+            p.update(random_state=int(s), contamination=float(np.mean(y_te)),
+                     device=device)
+            det = make_detector(p, mode="vae", device=device, verbose=0)
+            det.fit(X_tr_in)
+            dets[int(s)] = det
+        cache.append(dict(fold=f_idx, X_tr_in=X_tr_in, X_te=X_te, y_te=y_te,
+                          dets=dets))
+    if not cache:
+        raise RuntimeError("No valid CV fold (each needs inliers and both classes).")
+    return cache
+
+
+def eval_cv_copula_frozen(params, mode, cache, metric="ap",
+                          catch_exceptions=True):
+    """
+    Stage-2 CV score of a copula/gate configuration on the frozen VAEs.
+
+    Same aggregation as eval_cv_auc: mean over folds of the mean over
+    seeds, plus the across-fold and within-fold (seed) standard deviations.
+    """
+    fold_means, fold_seed_stds, last_err = [], [], None
+    for entry in cache:
+        vals = []
+        for s, det in entry["dets"].items():
+            try:
+                cop, _, _ = make_copula(params, mode)
+                det.refit_copula_only(
+                    entry["X_tr_in"], new_copula_model=cop,
+                    new_score_mode="hybrid",
+                    new_score_alpha=params.get("score_alpha"),
+                    new_score_gate_q=_gate_arg(params),
+                    new_score_gate_steep=params.get("score_gate_steep"))
+                parts = det.decision_parts(entry["X_te"])
+                vals.append(_cv_metric(entry["y_te"], parts["hybrid"], metric))
+            except Exception as e:
+                last_err = repr(e)
+                if not catch_exceptions:
+                    raise
+                safe_cuda_reset()
+        if vals:
+            fold_means.append(float(np.mean(vals)))
+            fold_seed_stds.append(float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0)
+    if not fold_means:
+        raise optuna.TrialPruned(f"No valid fold. last_err={last_err}")
+    mean_v    = float(np.mean(fold_means))
+    std_split = float(np.std(fold_means, ddof=1)) if len(fold_means) > 1 else 0.0
+    std_seed  = float(np.mean(fold_seed_stds))
+    return mean_v, std_split, std_seed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -661,12 +793,151 @@ def refit_holdout(
     return out
 
 #------------------------------------------------------------------------------
+def _rho(parts, mask=None, min_n=10):
+    """Pearson correlation between r_z and c_z (optionally on a subset)."""
+    r, c = parts.get("rz"), parts.get("cz")
+    if r is None or c is None:
+        return np.nan
+    r = np.asarray(r, dtype=float); c = np.asarray(c, dtype=float)
+    if mask is not None:
+        if int(np.sum(mask)) < min_n:
+            return np.nan
+        r, c = r[mask], c[mask]
+    if np.std(r) < 1e-12 or np.std(c) < 1e-12:
+        return np.nan
+    return float(np.corrcoef(r, c)[0, 1])
+
+
+def _base_copula(det):
+    cop = det.copula_
+    return getattr(cop, "base_copula", cop)
+
+
+# Gate used by the "fixed gate" ablation (the defaults of make_detector).
+ABLATION_FIXED_KAPPA = 5.0
+ABLATION_FIXED_Q     = 0.70
+# The "no PCA" ablation refits the copula on all residual dimensions; skipped
+# (NaN) above this many features, where a full-dimensional copula is too slow
+# or ill-conditioned.
+ABLATION_NO_PCA_MAX_D = 64
+
+# PCA before the copula. PCA scores are uncorrelated by construction, so a
+# Gaussian / skew-normal copula fitted on them sees almost no dependence
+# (only tail dependence partly survives the rotation). "auto": no PCA when
+# d <= NO_PCA_MAX_D (the copula is fitted on all residual coordinates, with
+# the cop_eps_corr shrinkage), PCA above it. "always": PCA in every dataset
+# (behaviour of the submitted version).
+NO_PCA_MAX_D = 64
+PCA_POLICY   = "auto"
+
+# Gate and copula weight. The ablation of the first revision run showed that
+# the gate (tuned or fixed) changes AP by < 0.01 everywhere, and that the
+# lower bound ω ≥ 0.3 forced the copula into the score even when validation
+# wanted it switched off. "off": s = (r_z + ω c_z)/(1 + ω), ω ∈ [OMEGA_MIN, 2].
+# "tuned": gate of the submitted version, ω ∈ [0.3, 2].
+GATE_POLICY = "off"
+OMEGA_MIN   = 0.0
+
+
+def _gate_arg(params):
+    """Value for refit_copula_only: "off" when the configuration has no gate."""
+    if "score_gate_q" in params and params["score_gate_q"] is None:
+        return "off"
+    return params.get("score_gate_q")
+
+
+def _use_pca(n_features):
+    return PCA_POLICY == "always" or int(n_features) > NO_PCA_MAX_D
+
+
+def _ablation_rows(det, mode, params, X_train_inliers, X_holdout, y_holdout,
+                   parts_tr, parts_ho, recall_fracs):
+    """
+    Ablation of the hybrid score for one fitted mode (one seed).
+
+    Post-hoc variants (same VAE, same copula):
+        recon        r_z only
+        copula_only  c_z only
+        no_gate      (r_z + ω c_z) / (1 + ω)          — gate removed
+        fixed_gate   gate with κ = 5, q = 0.70        — gate not tuned
+        with_gate    (when the main score has no gate) the fixed gate added
+        full         the tuned hybrid score
+    Refit variants (copula refitted on the frozen VAE):
+        no_pca       copula on all residual dimensions (d ≤ ABLATION_NO_PCA_MAX_D)
+        zscore       mean/std instead of median/MAD normalisation
+    """
+    from scipy.special import expit
+    rz, cz, gate = parts_ho["rz"], parts_ho["cz"], parts_ho["gate"]
+    omega = float(det.score_alpha)
+    thr_fix = float(np.quantile(parts_tr["rz"], ABLATION_FIXED_Q))
+    g_fix = expit(ABLATION_FIXED_KAPPA * (rz.astype(float) - thr_fix))
+    fuse = lambda w: (rz + w * cz) / (1.0 + w)
+    if det.score_gate_q is None:
+        # main score has no gate: ablate in the other direction
+        variants = {
+            "recon":       rz,
+            "copula_only": cz,
+            "with_gate":   fuse(g_fix * omega),
+            "full":        fuse(omega),
+        }
+    else:
+        variants = {
+            "recon":       rz,
+            "copula_only": cz,
+            "no_gate":     fuse(omega),
+            "fixed_gate":  fuse(g_fix * omega),
+            "full":        fuse(gate * omega),
+        }
+    rows = []
+    for v, sc in variants.items():
+        m = metrics_pack(y_holdout, sc, recall_fracs=recall_fracs)
+        rows.append({"variant": v, **m})
+
+    def _refit_variant(name, params_v, robust=True):
+        old_robust = det.score_use_robust
+        try:
+            det.score_use_robust = robust
+            cop, _, _ = make_copula(params_v, mode)
+            det.refit_copula_only(X_train_inliers, new_copula_model=cop,
+                                  new_score_mode="hybrid",
+                                  new_score_alpha=params_v.get("score_alpha"),
+                                  new_score_gate_q=_gate_arg(params_v),
+                                  new_score_gate_steep=params_v.get("score_gate_steep"))
+            sc = det.decision_parts(X_holdout)["hybrid"]
+            m = metrics_pack(y_holdout, sc, recall_fracs=recall_fracs)
+        except Exception as e:
+            warnings.warn(f"[ablation:{mode}:{name}] {e}")
+            m = {k: np.nan for k in ("auc", "ap")}
+            for f in recall_fracs:
+                m[f"recall@{int(round(100*f))}%"] = np.nan
+        finally:
+            det.score_use_robust = old_robust
+        rows.append({"variant": name, **m})
+
+    n_features = X_train_inliers.shape[1]
+    if params.get("n_pca_components") is None:
+        # main configuration has no PCA: ablate in the other direction, with
+        # the midpoint of the PCA search range of the submitted version
+        lat = int(params.get("latent_dim", 8))
+        nc = int(min(n_features - 1, (lat + max(lat, min(n_features, 32))) // 2))
+        _refit_variant("with_pca", {**params, "n_pca_components": max(1, nc)})
+    elif n_features <= ABLATION_NO_PCA_MAX_D:
+        _refit_variant("no_pca", {**params, "n_pca_components": None})
+    else:
+        rows.append({"variant": "no_pca", "auc": np.nan, "ap": np.nan,
+                     **{f"recall@{int(round(100*f))}%": np.nan for f in recall_fracs}})
+    _refit_variant("zscore", params, robust=False)
+    return rows
+
+
 def refit_holdout_shared_vae(
     best_params_by_mode,
     X_train_inliers, X_holdout, y_holdout,
     seeds=tuple(range(20)),
     device=None,
     recall_fracs=(0.01, 0.05, 0.10),
+    X_val=None,
+    ablation=True,
 ):
     """
     Paired refit: for each seed, train the VAE once and reuse its weights
@@ -677,28 +948,27 @@ def refit_holdout_shared_vae(
     reflects the copula component alone. Required for a methodologically
     sound paired Wilcoxon test.
 
-    Parameters
-    ----------
-    best_params_by_mode : dict
-        {'vae': params_vae, 'hybrid_gauss': params_g, ...}
-        All modes share the same VAE hyperparameters and differ only in
-        copula and gate hyperparameters.
-    X_train_inliers : ndarray
-    X_holdout : ndarray
-    y_holdout : ndarray
-    seeds : sequence of int
-    device : str or None
-    recall_fracs : tuple of float
+    Besides the holdout metrics, each (seed, mode) records:
+      * ρ_P = corr(r_z, c_z) on (i) the training inliers, (ii) the validation
+        set without labels, (iii) the mixed holdout, and (iv) the validation
+        points where the gate is open (g > 0.5) — sets (i), (ii), (iv) use
+        no labels;
+      * times: VAE fit, copula fit, inference per 1,000 points;
+      * the fitted copula's size (k) and, for skew copulas, max |α_j|;
+      * the ablation variants (see _ablation_rows) when ablation=True.
 
     Returns
     -------
     payloads : dict
-        {mode: {'best_params': ..., 'refit': {...}}}
+        {mode: {'best_params': ..., 'refit': {...}}}  (as before)
+    records : list of dict
+        Long format, one row per (seed, mode).
+    ablation_records : list of dict
+        Long format, one row per (seed, mode, variant).
     """
     y_holdout = np.asarray(y_holdout).astype(int)
     modes     = list(best_params_by_mode.keys())
 
-    # Initialise per-mode collectors.
     per_mode = {m: {
         "recon_auc_list": [], "recon_ap_list": [],
         "cop_auc_list":   [], "cop_ap_list":   [],
@@ -710,8 +980,8 @@ def refit_holdout_shared_vae(
         "gate_rate_anom_list":    [],
         "corr_recon_copula_list": [],
     } for m in modes}
+    records, ablation_records = [], []
 
-    # Main loop: each seed trains the VAE once.
     for s in seeds:
         # 1) Train the VAE once with the 'vae' mode hyperparameters.
         params_vae = dict(best_params_by_mode["vae"])
@@ -720,7 +990,9 @@ def refit_holdout_shared_vae(
         params_vae["device"]        = device
 
         det = make_detector(params_vae, mode="vae", device=device, verbose=0)
+        t0 = time.perf_counter()
         det.fit(X_train_inliers)
+        vae_fit_time = time.perf_counter() - t0
 
         # 2) Evaluate all modes reusing the same trained VAE.
         for mode in modes:
@@ -729,28 +1001,26 @@ def refit_holdout_shared_vae(
             params["contamination"] = float(np.mean(y_holdout))
             params["device"]        = device
 
+            t0 = time.perf_counter()
             if mode == "vae":
-                # Reconstruction-only mode — no copula needed.
-                det.refit_copula_only(
-                    X_train_inliers,
-                    new_copula_model=None,
-                    new_score_mode="recon",
-                )
+                det.refit_copula_only(X_train_inliers, new_copula_model=None,
+                                      new_score_mode="recon")
             else:
-                # Build the corresponding copula instance via make_detector.
-                tmp_det = make_detector(params, mode=mode, device=device, verbose=0)
-                new_cop = tmp_det.copula_model
+                new_cop, _, _ = make_copula(params, mode)
                 det.refit_copula_only(
                     X_train_inliers,
                     new_copula_model=new_cop,
                     new_score_mode="hybrid",
                     new_score_alpha=params.get("score_alpha"),
-                    new_score_gate_q=params.get("score_gate_q"),
+                    new_score_gate_q=_gate_arg(params),
                     new_score_gate_steep=params.get("score_gate_steep"),
                 )
-                del tmp_det
+            cop_fit_time = time.perf_counter() - t0
 
-            parts      = det.decision_parts(X_holdout)
+            t0 = time.perf_counter()
+            parts = det.decision_parts(X_holdout)
+            infer_ms_1k = 1e3 * (time.perf_counter() - t0) / max(len(X_holdout), 1) * 1000
+
             scores_rz  = parts["rz"]
             scores_cop = parts.get("copula")
             scores_hyb = parts.get("hybrid")
@@ -762,6 +1032,12 @@ def refit_holdout_shared_vae(
                 per_mode[mode]["recon_rec_lists"][f].append(
                     m_recon[f"recall@{int(round(100*f))}%"])
 
+            rec = {"seed": int(s), "method": mode,
+                   "kind": "vae" if mode == "vae" else "hybrid",
+                   "vae_fit_time_s": vae_fit_time,
+                   "copula_fit_time_s": cop_fit_time if mode != "vae" else np.nan,
+                   "infer_ms_per_1k": infer_ms_1k}
+
             if scores_cop is None or scores_hyb is None:
                 for key in ("cop_auc_list", "cop_ap_list",
                             "hyb_auc_list", "hyb_ap_list", "gain_auc_list",
@@ -770,6 +1046,8 @@ def refit_holdout_shared_vae(
                     per_mode[mode][key].append(np.nan)
                 for f in recall_fracs:
                     per_mode[mode]["hyb_rec_lists"][f].append(np.nan)
+                rec.update({k: v for k, v in m_recon.items()})
+                records.append(rec)
                 continue
 
             m_cop = metrics_pack(y_holdout, scores_cop, recall_fracs=recall_fracs)
@@ -790,18 +1068,52 @@ def refit_holdout_shared_vae(
                     m_hyb[f"recall@{int(round(100*f))}%"])
 
             gate = np.asarray(parts["gate"], dtype=float)
-            per_mode[mode]["gate_rate_norm_list"].append(
-                float(np.mean(gate[y_holdout == 0])) if np.any(y_holdout == 0) else np.nan)
-            per_mode[mode]["gate_rate_anom_list"].append(
-                float(np.mean(gate[y_holdout == 1])) if np.any(y_holdout == 1) else np.nan)
+            g_norm = float(np.mean(gate[y_holdout == 0])) if np.any(y_holdout == 0) else np.nan
+            g_anom = float(np.mean(gate[y_holdout == 1])) if np.any(y_holdout == 1) else np.nan
+            per_mode[mode]["gate_rate_norm_list"].append(g_norm)
+            per_mode[mode]["gate_rate_anom_list"].append(g_anom)
 
-            r = scores_rz.astype(float)
-            c = (parts["cz"].astype(float) if parts.get("cz") is not None
-                 else np.full_like(r, np.nan))
-            corr = float(np.corrcoef(r, c)[0, 1]) if (np.std(r) > 1e-12 and np.std(c) > 1e-12) else np.nan
-            per_mode[mode]["corr_recon_copula_list"].append(corr)
+            rho_hold = _rho(parts)
+            per_mode[mode]["corr_recon_copula_list"].append(rho_hold)
 
-     # Final aggregation — same structure as refit_holdout output.
+            # ρ_P on label-free sets.
+            parts_tr = det.decision_parts(X_train_inliers)
+            rho_train = _rho(parts_tr)
+            if X_val is not None:
+                parts_va = det.decision_parts(X_val)
+                rho_val = _rho(parts_va)
+                rho_val_gated = _rho(parts_va, mask=np.asarray(parts_va["gate"]) > 0.5)
+            else:
+                rho_val = rho_val_gated = np.nan
+
+            bc = _base_copula(det)
+            alpha = getattr(bc, "alpha_", None)
+            rec.update({k: v for k, v in m_hyb.items()})
+            rec.update({
+                "rho_train": rho_train, "rho_val": rho_val,
+                "rho_val_gated": rho_val_gated, "rho_hold": rho_hold,
+                "gate_norm": g_norm, "gate_anom": g_anom,
+                "copula_k": getattr(bc, "k_", np.nan),
+                "skew_alpha_maxabs": (float(np.max(np.abs(alpha)))
+                                      if alpha is not None else np.nan),
+                "n_pca_components": params.get("n_pca_components"),
+                "score_alpha": params.get("score_alpha"),
+                "score_gate_q": params.get("score_gate_q"),
+                "score_gate_steep": params.get("score_gate_steep"),
+                "t_df": params.get("t_df") if "t" in mode else np.nan,
+            })
+            records.append(rec)
+
+            if ablation:
+                for row in _ablation_rows(det, mode, params, X_train_inliers,
+                                          X_holdout, y_holdout, parts_tr, parts,
+                                          recall_fracs):
+                    ablation_records.append({"seed": int(s), "method": mode, **row})
+
+        del det
+        safe_cuda_reset()
+
+    # Final aggregation — same structure as refit_holdout output.
     def ms(arr):
         a = np.asarray(arr, dtype=float); a = a[np.isfinite(a)]
         if a.size == 0: return np.nan, np.nan
@@ -843,7 +1155,8 @@ def refit_holdout_shared_vae(
 
         payloads[mode] = {"best_params": best_params_by_mode[mode], "refit": out}
 
-    return payloads
+    return payloads, records, ablation_records
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Section 8 — Statistical tests
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1048,14 +1361,26 @@ MODE_LABELS = {
 
 # External baselines — colours distinct from VAE modes
 BASELINE_COLORS = {
-    "iforest": "#8172B2",
-    "lof":     "#C44E52",
-    "ae":      "#64B5CD",
+    "iforest":  "#8172B2",
+    "lof":      "#C44E52",
+    "ae":       "#64B5CD",
+    "copod":    "#CCB974",
+    "ecod":     "#8C8C8C",
+    "deepsvdd": "#DA8BC3",
+    "icl":      "#3B7A57",
+    "dif":      "#E3A857",
+    "neutral":  "#5F4B8B",
 }
 BASELINE_LABELS = {
-    "iforest": "Isolation Forest",
-    "lof":     "LOF",
-    "ae":      "AE simples",
+    "iforest":  "Isolation Forest",
+    "lof":      "LOF",
+    "ae":       "AE simples",
+    "copod":    "COPOD",
+    "ecod":     "ECOD",
+    "deepsvdd": "DeepSVDD",
+    "icl":      "ICL",
+    "dif":      "DIF",
+    "neutral":  "NeuTraL",
 }
 
 _mnist_cache    = {}
@@ -1239,7 +1564,8 @@ def load_kddcup99(subset="SA", seed=42, test_size=0.30, subsample_frac=0.10):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _load_adbench_openml(name, openml_id, normal_label,
-                          cache_key, test_size=0.30, seed=42):
+                          cache_key, test_size=0.30, seed=42,
+                          drop_cols=None):
     """
     Generic loader for ADBench datasets via OpenML.
 
@@ -1291,7 +1617,11 @@ def _load_adbench_openml(name, openml_id, normal_label,
 
         print(f"[loader] {name}: anomaly_class='{anomaly_class}' | outlier_rate={rate:.4f}")
 
-    X_df = df.drop(columns=[tcol]).apply(pd.to_numeric, errors="coerce")
+    X_df = df.drop(columns=[tcol])
+    if drop_cols:
+        X_df = X_df.drop(columns=list(drop_cols))
+        print(f"[loader] {name}: dropped {len(drop_cols)} columns (label leakage)")
+    X_df = X_df.apply(pd.to_numeric, errors="coerce")
     X_df = X_df.replace([np.inf, -np.inf], np.nan)
     X    = X_df.values.astype(np.float32)
 
@@ -1303,7 +1633,19 @@ def _load_adbench_openml(name, openml_id, normal_label,
 
 
 def load_thyroid(seed=42, test_size=0.30):
-    return _load_adbench_openml("Annthyroid", 40, normal_label=3,
+    """Annthyroid (thyroid-ann), OpenML data_id = 40497: 3,772 x 21, class 3 = normal,
+    classes 1-2 = anomalies (~7.5 %), as in the manuscript's dataset table.
+
+    The public repository previously pointed to data_id = 40, which is the Sonar
+    dataset (208 x 60, Mine/Rock); the shape check below guards against that."""
+    ds = _adbench_cache.get("thyroid")
+    if ds is None:
+        ds = fetch_openml(data_id=40497, as_frame=True, parser="auto", cache=True)
+        _adbench_cache["thyroid"] = ds
+    n_feat = ds.frame.shape[1] - 1
+    assert ds.frame.shape[0] == 3772 and n_feat == 21, \
+        f"OpenML 40497 is not thyroid-ann as expected: shape={ds.frame.shape}"
+    return _load_adbench_openml("Annthyroid", 40497, normal_label=3,
                                  cache_key="thyroid",
                                  test_size=test_size, seed=seed)
 
@@ -1360,9 +1702,152 @@ def load_satellite(seed=42, test_size=0.30):
 
 
 def load_cardiotocography(seed=42, test_size=0.30):
+    """Cardiotocography from ADBench (healthcare, d = 21, ~22 % anomalies, n = 2,114).
+    ADBench definition: pathologic/suspect fetal state (NSP) vs normal."""
+    return load_adbench_npz("cardiotocography", seed=seed, test_size=test_size)
+
+
+def load_cardiotocography_openml(seed=42, test_size=0.30):
+    """Old version (OpenML 1466, class C vs rest), kept only to document the
+    label leakage found during the revision. Not used in the article."""
+    # OpenML 1466 keeps the 10 one-hot indicators of the target (A..SUSP)
+    # as V26..V35: they encode the label exactly and must be removed.
+    leak = [f"V{i}" for i in range(26, 36)]
+    ds = _adbench_cache.get("cardio")
+    if ds is None:
+        ds = fetch_openml(data_id=1466, as_frame=True, parser="auto", cache=True)
+        _adbench_cache["cardio"] = ds
+    oh = ds.frame[leak].astype(float)
+    assert set(np.unique(oh.values)) <= {0.0, 1.0} and (oh.sum(axis=1) == 1).all(), \
+        "V26..V35 are not the one-hot class indicators; check the column order"
     return _load_adbench_openml("cardiotocography", 1466, normal_label=1,
                                  cache_key="cardio",
-                                 test_size=test_size, seed=seed)
+                                 test_size=test_size, seed=seed,
+                                 drop_cols=leak)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ADBENCH .npz LOADERS (exact benchmark files, pinned commit + SHA-256)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Files come from the ADBench repository (Han et al., 2022), pinned to one
+# commit, and are checked against their SHA-256 before use, so every run
+# reads byte-identical data. Each file holds X (features) and y (1 = anomaly).
+
+ADBENCH_COMMIT = "3dac8221081e190f157d78e93bfa8867f90d0965"
+ADBENCH_URL    = ("https://github.com/Minqi824/ADBench/raw/{commit}"
+                  "/adbench/datasets/Classical/{file}")
+ADBENCH_DIR    = Path("data/adbench")
+
+# name: (file, sha256, domain)
+ADBENCH_FILES = {
+    "musk":        ("25_musk.npz",
+                    "2ed3f4392197b76a1e59116ff880c7720a4b026cf4842073a53b56fdea265017",
+                    "chemistry"),
+    "census":      ("9_census.npz",
+                    "6739999359a3b8c285ea902943732c3d6a331d776e6333a7d991198bd2686b56",
+                    "socioeconomic"),
+    "fraud":       ("13_fraud.npz",
+                    "353b9a156b3f20e0739fafacdff76ef5cad1eeb7323be0ae71d384bf0e2594a6",
+                    "finance"),
+    "speech":      ("36_speech.npz",
+                    "aa647e9e3af9b021fc991bdf091e02ec8724fa8e9d3e8edf5394a8e6fe840190",
+                    "audio"),
+    "cardiotocography": ("7_Cardiotocography.npz",
+                         "5ae84910430f05923e11b6f537243263977c9136949dabd891e3570aeec51e29",
+                         "healthcare"),
+    "internetads": ("17_InternetAds.npz",
+                    "bdd8ad5cf5bf2cb96cba53dde30d522d0f6a279083a8e2bc7efbac5981b04385",
+                    "web"),
+}
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fetch_adbench_file(name: str) -> Path:
+    """Return the local path of an ADBench file, downloading it if needed."""
+    fname, sha, _ = ADBENCH_FILES[name]
+    path = ADBENCH_DIR / fname
+    if not path.exists():
+        _ensure_dir(ADBENCH_DIR)
+        url = ADBENCH_URL.format(commit=ADBENCH_COMMIT, file=fname)
+        print(f"[loader] Downloading {fname} from ADBench ({url})...")
+        urllib.request.urlretrieve(url, path)
+    got = _sha256(path)
+    if sha is None:
+        print(f"[loader] WARNING: no pinned SHA-256 for {fname}. Computed: {got}\n"
+              f"[loader]          Pin it in ADBENCH_FILES['{name}'] for reproducibility.")
+        return path
+    if got != sha:
+        raise RuntimeError(
+            f"[loader] SHA-256 mismatch for {path}: expected {sha}, got {got}. "
+            f"Delete the file and download it again.")
+    return path
+
+
+def load_adbench_npz(name, seed=42, test_size=0.30, n_max=None,
+                     subsample_seed=0):
+    """
+    Load an ADBench .npz dataset and split it like the other loaders.
+
+    Parameters
+    ----------
+    name : str
+        Key of ADBENCH_FILES.
+    seed : int
+        Seed of the stratified train/test split (same role as in the other
+        loaders).
+    n_max : int or None
+        If the dataset has more rows, a stratified subsample of n_max rows
+        is drawn first (anomaly rate preserved). The subsample uses its own
+        fixed seed, so the same rows are used whatever the split seed.
+    """
+    path = _fetch_adbench_file(name)
+    with np.load(path, allow_pickle=False) as d:
+        X = d["X"].astype(np.float32)
+        y = d["y"].astype(int)
+    n_full = len(y)
+    if n_max is not None and n_full > n_max:
+        X, _, y, _ = train_test_split(X, y, train_size=int(n_max),
+                                      random_state=int(subsample_seed), stratify=y)
+    X = np.where(np.isfinite(X), X, np.nan)
+    X_inliers, X_test, y_test = _split_and_impute(X, y, test_size, seed)
+    print(f"[loader] {name} (ADBench, {ADBENCH_FILES[name][2]}): "
+          f"rows={len(y)}/{n_full} | d={X.shape[1]} | inliers={X_inliers.shape[0]} | "
+          f"test={X_test.shape[0]} | anomalies test={int(y_test.sum())} "
+          f"({float(np.mean(y_test)):.4f})")
+    return X_inliers, X_test, y_test
+
+
+def load_musk(seed=42, test_size=0.30):
+    """Musk (chemistry, d = 166, 3.2 % anomalies, n = 3,062)."""
+    return load_adbench_npz("musk", seed=seed, test_size=test_size)
+
+
+def load_census(seed=42, test_size=0.30):
+    """Census (socioeconomic, d = 500, 6.2 % anomalies); stratified 30,000-row subsample."""
+    return load_adbench_npz("census", seed=seed, test_size=test_size, n_max=30_000)
+
+
+def load_fraud(seed=42, test_size=0.30):
+    """Credit-card fraud (finance, d = 29, 0.17 % anomalies); stratified 60,000-row subsample."""
+    return load_adbench_npz("fraud", seed=seed, test_size=test_size, n_max=60_000)
+
+
+def load_speech(seed=42, test_size=0.30):
+    """Speech (audio, d = 400, 1.65 % anomalies, n = 3,686). Few anomalies: ~9 in the holdout."""
+    return load_adbench_npz("speech", seed=seed, test_size=test_size)
+
+
+def load_internetads(seed=42, test_size=0.30):
+    """InternetAds (web, d = 1,555, 18.7 % anomalies, n = 1,966)."""
+    return load_adbench_npz("internetads", seed=seed, test_size=test_size)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1500,25 +1985,126 @@ class _AEBaseline:
         return scores_per_seed
 
 
-def run_baselines(X_train_inliers, X_test, y_test, seeds, device="cuda"):
+class _LibraryBaseline:
     """
-    Run the three external baselines with the same seeds used for VAE refit.
+    Wrapper for PyOD / DeepOD detectors trained on inliers only.
+
+    A StandardScaler is fitted on the training inliers and applied to both
+    sets (no leakage). Every detector follows the convention that a higher
+    decision_function value means more anomalous. Hyperparameters are the
+    library defaults (the protocol used by ADBench), so the baselines are
+    not tuned on labelled validation data.
+
+    Parameters
+    ----------
+    factory : callable (seed, n_features, device) -> detector
+    seeded : bool
+        False for deterministic detectors (COPOD, ECOD): fitted once, and
+        the same scores are reused for every seed.
+    """
+
+    def __init__(self, factory, seeded=True):
+        self.factory = factory
+        self.seeded  = bool(seeded)
+        self.fit_times_ = []
+
+    def fit_predict_seeds(self, X_train, X_test, seeds):
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        sc  = StandardScaler().fit(X_train)
+        Xtr = sc.transform(X_train).astype(np.float32)
+        Xte = sc.transform(X_test).astype(np.float32)
+        scores_per_seed, self.fit_times_ = [], []
+        for i, s in enumerate(seeds):
+            if not self.seeded and i > 0:
+                scores_per_seed.append(scores_per_seed[0])
+                continue
+            np.random.seed(int(s)); torch.manual_seed(int(s))
+            t0 = time.perf_counter()
+            m  = self.factory(int(s), Xtr.shape[1], dev)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                m.fit(Xtr)
+                scores = np.asarray(m.decision_function(Xte), dtype=np.float32)
+            self.fit_times_.append(time.perf_counter() - t0)
+            scores_per_seed.append(scores)
+        return scores_per_seed
+
+
+def _pyod_deepod_baselines():
+    """
+    PyOD and DeepOD baselines available in this environment.
+
+    PyOD (pip install pyod):
+        COPOD (Li et al., 2020), ECOD (Li et al., 2022) — copula /
+        empirical-CDF detectors, deterministic.
+    DeepOD (pip install deepod==0.4.1 --no-deps; its metadata pins
+    torch<1.13.1, but the tabular models run on torch 2.x):
+        DeepSVDD (Ruff et al., 2018), ICL (Shenkar & Wolf, 2022),
+        DIF (Xu et al., 2023), NeuTraL (Qiu et al., 2021).
+    A missing library only removes its detectors, with a warning.
+    """
+    out = {}
+    try:
+        from pyod.models.copod import COPOD
+        from pyod.models.ecod import ECOD
+        out["copod"] = _LibraryBaseline(lambda s, d, dev: COPOD(), seeded=False)
+        out["ecod"]  = _LibraryBaseline(lambda s, d, dev: ECOD(),  seeded=False)
+    except ImportError:
+        warnings.warn("[baselines] PyOD not installed — COPOD/ECOD skipped "
+                      "(pip install pyod).")
+    try:
+        from deepod.models.tabular import (DeepSVDD, ICL, DeepIsolationForest,
+                                           NeuTraL)
+        dk = lambda s, dev: dict(device=dev, random_state=s, verbose=0)
+        out["deepsvdd"] = _LibraryBaseline(lambda s, d, dev: DeepSVDD(**dk(s, dev)))
+        out["icl"]      = _LibraryBaseline(lambda s, d, dev: ICL(**dk(s, dev)))
+        out["dif"]      = _LibraryBaseline(lambda s, d, dev: DeepIsolationForest(**dk(s, dev)))
+        out["neutral"]  = _LibraryBaseline(lambda s, d, dev: NeuTraL(**dk(s, dev)))
+    except ImportError:
+        warnings.warn("[baselines] DeepOD not installed — DeepSVDD/ICL/DIF/NeuTraL "
+                      "skipped (pip install deepod==0.4.1 --no-deps).")
+    return out
+
+
+# Baselines run by default. ICL and NeuTraL (DeepOD) stay available through
+# include= / --baselines but are left out by default: they are the slowest
+# detectors and add little to the comparison asked for by the reviewers.
+DEFAULT_BASELINES = ("iforest", "lof", "ae", "copod", "ecod", "deepsvdd", "dif")
+
+
+def run_baselines(X_train_inliers, X_test, y_test, seeds, device="cuda",
+                  include=None):
+    """
+    Run the external baselines with the same seeds used for the VAE refit.
+
+    Parameters
+    ----------
+    include : iterable of str or None
+        Baseline keys to run (see BASELINE_LABELS). None = DEFAULT_BASELINES.
 
     Returns
     -------
     dict
-        {baseline_name: {auc_mean, auc_std, ap_mean, ap_std, ...}}
+        {baseline_name: {auc_mean, auc_std, ap_mean, ap_std, ...,
+                         scores_list, fit_time_mean}}
     """
     baselines = {
         "iforest": _IForestBaseline(),
         "lof":     _LOFBaseline(),
         "ae":      _AEBaseline(device=device),
     }
+    baselines.update(_pyod_deepod_baselines())
+    if include is None:
+        include = DEFAULT_BASELINES
+    if include is not None:
+        baselines = {k: v for k, v in baselines.items() if k in set(include)}
     results = {}
     for bname, bl in baselines.items():
         print(f"  [baseline] {BASELINE_LABELS[bname]}...", end=" ")
         try:
+            t_bl = time.perf_counter()
             scores_list = bl.fit_predict_seeds(X_train_inliers, X_test, seeds)
+            t_bl = time.perf_counter() - t_bl
             auc_list, ap_list = [], []
             rec1_list, rec5_list, rec10_list = [], [], []
             for sc in scores_list:
@@ -1541,13 +2127,18 @@ def run_baselines(X_train_inliers, X_test, y_test, seeds, device="cuda"):
             r5_m,  r5_s    = ms(rec5_list)
             r10_m, r10_s   = ms(rec10_list)
 
+            fit_times = getattr(bl, "fit_times_", None)
             results[bname] = dict(
                 auc_mean=auc_m,  auc_std=auc_s,
                 ap_mean=ap_m,    ap_std=ap_s,
                 rec1_mean=r1_m,  rec1_std=r1_s,
                 rec5_mean=r5_m,  rec5_std=r5_s,
                 rec10_mean=r10_m,rec10_std=r10_s,
+                ap_list=ap_list, auc_list=auc_list, rec1_list=rec1_list,
+                rec5_list=rec5_list, rec10_list=rec10_list,
                 scores_list=scores_list,
+                fit_time_mean=(float(np.mean(fit_times)) if fit_times
+                               else t_bl / max(len(seeds), 1)),
             )
             print(f"AUC={auc_m:.4f}  AP={ap_m:.4f}  Rec@1%={r1_m:.4f}")
         except Exception as e:
@@ -1564,15 +2155,13 @@ def _make_trial_callback(mode_label):
     _KEY_PARAMS = {
         'vae':               ['latent_dim', 'width', 'epoch_num', 'lr', 'dropout'],
         'hybrid_gauss':      ['score_alpha', 'score_gate_q', 'score_gate_steep',
-                              'beta', 'n_pca_components', 'cop_eps_corr'],
+                              'n_pca_components', 'cop_eps_corr'],
         'hybrid_t':          ['score_alpha', 'score_gate_q', 'score_gate_steep',
-                              'beta', 't_df', 'n_pca_components', 'cop_eps_corr'],
+                              't_df', 'n_pca_components', 'cop_eps_corr'],
         'hybrid_skew_normal':['score_alpha', 'score_gate_q', 'score_gate_steep',
-                              'beta', 'n_pca_components', 'cop_eps_corr',
-                              'estimate_alpha'],
+                              'n_pca_components', 'cop_eps_corr'],
         'hybrid_skew_t':     ['score_alpha', 'score_gate_q', 'score_gate_steep',
-                              'beta', 't_df', 'n_pca_components', 'cop_eps_corr',
-                              'estimate_alpha'],
+                              't_df', 'n_pca_components', 'cop_eps_corr'],
     }
     keys = _KEY_PARAMS.get(str(mode_label).lower(), [])
     def callback(study, trial):
@@ -1592,7 +2181,8 @@ def _make_trial_callback(mode_label):
     return callback
 
 
-def make_objective_vae(X_all, y_all, cv, device, seed_list, n_features):
+def make_objective_vae(X_all, y_all, cv, device, seed_list, n_features,
+                       metric="ap"):
     """Stage 1 Optuna objective: tune VAE hyperparameters without copula."""
     def objective(trial):
         latent_dim   = trial.suggest_categorical("latent_dim",  [4, 8, 16])
@@ -1622,7 +2212,7 @@ def make_objective_vae(X_all, y_all, cv, device, seed_list, n_features):
         mean_auc, std_split, std_seed = eval_cv_auc(
             params, mode="vae", X_all=X_all, y_all=y_all,
             cv=cv, seed_list=seed_list, device=device,
-            min_folds=1, verbose_folds=False,
+            min_folds=1, verbose_folds=False, metric=metric,
         )
         if not np.isfinite(mean_auc):
             raise optuna.TrialPruned("CV returned NaN.")
@@ -1630,69 +2220,74 @@ def make_objective_vae(X_all, y_all, cv, device, seed_list, n_features):
     return objective
 
 
-def make_objective_copula(vae_base_params, mode, X_all, y_all, cv,
-                           device, seed_list, n_features,
-                           image_dataset=False):
+def make_objective_copula(vae_base_params, mode, cache, n_features,
+                          image_dataset=False, metric="ap"):
     """
-    Stage 2 Optuna objective: tune copula and gate hyperparameters with VAE frozen.
+    Stage 2 Optuna objective: tune copula and gate hyperparameters with the
+    VAE frozen (see build_frozen_vae_cache).
 
-    score_gate_steep ∈ [1, 20] is included in the search space, replacing
-    the previously hardcoded value of 5.
+    Only copula/gate parameters are searched. The VAE is never retrained in
+    Stage 2, so β and the KL warm-up keep their Stage-1 values (β = 1, no
+    warm-up) — the same VAE used in the paired holdout refit.
 
     Parameters
     ----------
     vae_base_params : dict
         Fixed VAE hyperparameters from Stage 1.
     mode : str
+    cache : list
+        Output of build_frozen_vae_cache.
     image_dataset : bool
         If True, enforces n_pca >= 16 and score_alpha <= 1.0.
+    metric : {"ap", "auc"}
     """
     mode_l = str(mode).strip().lower()
 
     def objective(trial):
-        beta         = trial.suggest_float("beta",         0.001, 0.5,  log=True)
-        score_alpha  = trial.suggest_float("score_alpha",  0.3,   1.0 if image_dataset else 2.0)
-        score_gate_q = trial.suggest_float("score_gate_q", 0.50,  0.95)
-        # Gate steepness controls the sharpness of the sigmoid transition.
-        score_gate_steep = trial.suggest_float("score_gate_steep", 1.0, 20.0)
+        hi = 1.0 if image_dataset else 2.0
+        if GATE_POLICY == "off":
+            score_alpha      = trial.suggest_float("score_alpha", OMEGA_MIN, hi)
+            score_gate_q     = None
+            score_gate_steep = 5.0
+        else:
+            score_alpha  = trial.suggest_float("score_alpha",  0.3, hi)
+            score_gate_q = trial.suggest_float("score_gate_q", 0.50,  0.95)
+            # Gate steepness controls the sharpness of the sigmoid transition.
+            score_gate_steep = trial.suggest_float("score_gate_steep", 1.0, 20.0)
         cop_eps_corr = trial.suggest_float("cop_eps_corr", 1e-5,  1e-1, log=True)
         t_df         = trial.suggest_float("t_df", 3.0, 30.0) if "t" in mode_l else 8.0
 
-        # α estimation method for skew copulas.
-        if "skew" in mode_l:
-            estimate_alpha = trial.suggest_categorical("estimate_alpha", ["moments", "mle"])
-        else:
-            estimate_alpha = "mle"
+        # α of the skew copulas is always estimated by maximum pseudo-likelihood
+        # (detector._estimate_skew_mle). The method-of-moments value is only
+        # its starting point: on its own it is biased towards α = 0, so it is
+        # no longer a search option.
+        estimate_alpha = "mle"
 
-        pca_min = 16 if image_dataset else int(vae_base_params.get("latent_dim", 8))
-        pca_max = min(n_features, 32)
-        pca_max = max(pca_min, pca_max)
-        n_pca   = trial.suggest_int("n_pca_components", pca_min, pca_max)
+        if _use_pca(n_features):
+            pca_min = 16 if image_dataset else int(vae_base_params.get("latent_dim", 8))
+            pca_max = min(n_features, 32)
+            pca_max = max(pca_min, pca_max)
+            n_pca   = trial.suggest_int("n_pca_components", pca_min, pca_max)
+        else:
+            n_pca   = None
 
         params = dict(vae_base_params)
         params.update(dict(
-            beta=beta,
-            warmup_epochs=max(1, int(round(params.get("epoch_num", 30) * 0.10))),
             score_alpha=score_alpha,
             score_gate_q=score_gate_q,
-            score_gate_steep=score_gate_steep,   # B3
+            score_gate_steep=score_gate_steep,
             cop_eps_corr=cop_eps_corr,
             cop_eps_marg=1e-6,
             t_df=t_df,
             estimate_alpha=estimate_alpha,
             n_pca_components=n_pca,
-            contamination=0.1,
-            random_state=0,
         ))
 
-        mean_auc, std_split, std_seed = eval_cv_auc(
-            params, mode=mode_l, X_all=X_all, y_all=y_all,
-            cv=cv, seed_list=seed_list, device=device,
-            min_folds=1, verbose_folds=False,
-        )
-        if not np.isfinite(mean_auc):
+        mean_v, std_split, std_seed = eval_cv_copula_frozen(
+            params, mode_l, cache, metric=metric)
+        if not np.isfinite(mean_v):
             raise optuna.TrialPruned("CV returned NaN.")
-        return float(mean_auc - 0.20 * std_split - 0.10 * std_seed)
+        return float(mean_v - 0.20 * std_split - 0.10 * std_seed)
     return objective
 
 
@@ -1709,12 +2304,32 @@ def run_two_stage_benchmark(
     recall_fracs    = (0.01, 0.05, 0.10),
     pruner_type     = "median",
     image_dataset   = False,
+    objective       = None,
+    fixed_best_params = None,
+    ablation        = True,
+    X_val_fixed     = None,
+    y_val_fixed     = None,
 ):
     """
     Full benchmark with two-stage Optuna optimisation.
 
     Stage 1: tune VAE architecture (n_trials_vae trials).
     Stage 2: freeze VAE, tune copula and gate per mode (n_trials_copula trials).
+             The Stage-1 VAE is trained once per (fold, seed) and reused by
+             every Stage-2 trial (build_frozen_vae_cache).
+
+    objective : {"ap", "auc"} or None
+        Metric optimised in both stages (None = OBJECTIVE_METRIC).
+    fixed_best_params : dict or None
+        {mode: params}. If given, both Optuna stages are skipped and these
+        hyperparameters are used for the paired refit (used to reuse the
+        hyperparameters tuned on the first split).
+    ablation : bool
+        Record the ablation variants of every hybrid mode.
+    X_val_fixed, y_val_fixed : ndarray or None
+        Explicit validation (tuning) set. When given, X_test / y_test are
+        used entirely as the holdout and split_seed is ignored (protocol
+        tune="fixed" of run_dataset_multisplit).
 
     All modes share the same VAE weights, so auc_recon is identical across
     modes and any improvement is attributable to the copula component alone.
@@ -1722,11 +2337,17 @@ def run_two_stage_benchmark(
     import time
     t0         = time.time()
     n_features = X_train_inliers.shape[1]
+    metric     = objective or OBJECTIVE_METRIC
+    print(f"Optuna objective: {metric.upper()} (both stages)")
 
-    X_val, X_holdout, y_val, y_holdout = train_test_split(
-        X_test, y_test, test_size=0.50,
-        random_state=int(split_seed), stratify=y_test
-    )
+    if X_val_fixed is not None:
+        X_val, y_val = X_val_fixed, np.asarray(y_val_fixed).astype(int)
+        X_holdout, y_holdout = X_test, np.asarray(y_test).astype(int)
+    else:
+        X_val, X_holdout, y_val, y_holdout = train_test_split(
+            X_test, y_test, test_size=0.50,
+            random_state=int(split_seed), stratify=y_test
+        )
     cv = cv_obj if cv_obj is not None else StratifiedKFold(
         n_splits=3, shuffle=True, random_state=42
     )
@@ -1735,120 +2356,144 @@ def run_two_stage_benchmark(
     print(f"outlier_rate val={float(np.mean(y_val)):.4f} | "
           f"holdout={float(np.mean(y_holdout)):.4f}")
 
-    # ── Estágio 1: otimizar VAE ───────────────────────────────────────────────
-    print(f"\n{'='*60}\n  STAGE 1 — VAE optimisation ({n_trials_vae} trials)\n{'='*60}")
+    vae_cache = None
+    t_opt = time.time()
+    if fixed_best_params is None:
+        # ── Estágio 1: otimizar VAE ───────────────────────────────────────────────
+        print(f"\n{'='*60}\n  STAGE 1 — VAE optimisation ({n_trials_vae} trials)\n{'='*60}")
 
-    pruner_s1 = (optuna.pruners.NopPruner() if pruner_type == "none"
-                 else optuna.pruners.MedianPruner(
-                     n_startup_trials=max(3, int(0.15 * n_trials_vae))))
+        pruner_s1 = (optuna.pruners.NopPruner() if pruner_type == "none"
+                     else optuna.pruners.MedianPruner(
+                         n_startup_trials=max(3, int(0.15 * n_trials_vae))))
 
-    study_vae = optuna.create_study(direction="maximize", pruner=pruner_s1)
-    study_vae.optimize(
-        make_objective_vae(X_val, y_val, cv, device, optuna_seeds, n_features),
-        n_trials=int(n_trials_vae),
-        callbacks=[_make_trial_callback('vae')]
-    )
+        study_vae = optuna.create_study(
+            direction="maximize", pruner=pruner_s1,
+            sampler=optuna.samplers.TPESampler(seed=OPTUNA_SAMPLER_SEED))
+        study_vae.optimize(
+            make_objective_vae(X_val, y_val, cv, device, optuna_seeds, n_features,
+                               metric=metric),
+            n_trials=int(n_trials_vae),
+            callbacks=[_make_trial_callback('vae')]
+        )
 
-    complete_vae = study_vae.get_trials(states=(optuna.trial.TrialState.COMPLETE,))
-    if not complete_vae:
-        warnings.warn("[Stage 1] All VAE trials pruned — falling back to defaults.")
-        vae_best_p = {}
-    else:
-        vae_best_p = study_vae.best_params.copy()
-        print(f"  Complete trials: {len(complete_vae)}/{n_trials_vae} | "
-              f"best CV: {study_vae.best_value:.4f}")
-        print(f"  VAE params: latent_dim={vae_best_p.get('latent_dim')} | "
-              f"width={vae_best_p.get('width')} | "
-              f"epoch_num={vae_best_p.get('epoch_num')} | "
-              f"lr={vae_best_p.get('lr', 0):.5f}")
-
-    # — assemble complete vae_base_params
-    w = int(vae_best_p.pop("width", 128))
-    vae_base_params = dict(
-        preprocessing=True,
-        scaler_type  = vae_best_p.get("scaler_type", "standard"),
-        lr           = float(vae_best_p.get("lr",           1e-3)),
-        weight_decay = float(vae_best_p.get("weight_decay", 1e-5)),
-        epoch_num    = int(vae_best_p.get("epoch_num",      30)),
-        batch_size   = int(vae_best_p.get("batch_size",     256)),
-        latent_dim   = int(vae_best_p.get("latent_dim",     8)),
-        encoder_layers = (w, w//2, w//4),
-        decoder_layers = (w//4, w//2, w),
-        dropout      = float(vae_best_p.get("dropout",      0.0)),
-        capacity     = float(vae_best_p.get("capacity",     0.0)),
-        beta         = 1.0,
-        warmup_epochs= 0,
-        score_use_robust = True,
-        cop_eps_marg = 1e-6,
-        cop_eps_corr = 1e-3,
-        n_pca_components = None,
-        score_alpha  = 0.0,
-        score_gate_q = 0.70,
-        t_df         = 8.0,
-    )
-
-    # ── Stage 2: optimise copula for each hybrid mode ────────────────────────
-    # Collect best_params for all modes before running the paired refit.
-    best_params_by_mode = {}
-    studies_by_mode     = {}
-
-    for mode in modes:
-        print(f"\n{'='*60}\n  MODE: {mode.upper()}\n{'='*60}")
-
-        if mode == "vae":
-            best_params = dict(vae_base_params)
-            best_params["score_mode"] = "recon"
-            study_used  = study_vae
+        complete_vae = study_vae.get_trials(states=(optuna.trial.TrialState.COMPLETE,))
+        if not complete_vae:
+            warnings.warn("[Stage 1] All VAE trials pruned — falling back to defaults.")
+            vae_best_p = {}
         else:
-            print(f"  Stage 2 — copula optimisation ({n_trials_copula} trials)")
-            pruner_s2 = (optuna.pruners.NopPruner() if pruner_type == "none"
-                         else optuna.pruners.MedianPruner(
-                             n_startup_trials=max(3, int(0.15 * n_trials_copula))))
-            study_cop = optuna.create_study(direction="maximize", pruner=pruner_s2)
-            study_cop.optimize(
-                make_objective_copula(
-                    vae_base_params, mode=mode,
-                    X_all=X_val, y_all=y_val, cv=cv,
-                    device=device, seed_list=optuna_seeds,
-                    n_features=n_features,
-                    image_dataset=image_dataset,
-                ),
-                n_trials=int(n_trials_copula),
-                callbacks=[_make_trial_callback(mode)]
-            )
-            complete_cop = study_cop.get_trials(
-                states=(optuna.trial.TrialState.COMPLETE,))
-            if not complete_cop:
-                warnings.warn(ff"[{mode}] All copula trials pruned — falling back to defaults.")
-                cop_best_p = {}
+            vae_best_p = study_vae.best_params.copy()
+            print(f"  Complete trials: {len(complete_vae)}/{n_trials_vae} | "
+                  f"best CV: {study_vae.best_value:.4f}")
+            print(f"  VAE params: latent_dim={vae_best_p.get('latent_dim')} | "
+                  f"width={vae_best_p.get('width')} | "
+                  f"epoch_num={vae_best_p.get('epoch_num')} | "
+                  f"lr={vae_best_p.get('lr', 0):.5f}")
+
+        # — assemble complete vae_base_params
+        w = int(vae_best_p.pop("width", 128))
+        vae_base_params = dict(
+            preprocessing=True,
+            scaler_type  = vae_best_p.get("scaler_type", "standard"),
+            lr           = float(vae_best_p.get("lr",           1e-3)),
+            weight_decay = float(vae_best_p.get("weight_decay", 1e-5)),
+            epoch_num    = int(vae_best_p.get("epoch_num",      30)),
+            batch_size   = int(vae_best_p.get("batch_size",     256)),
+            latent_dim   = int(vae_best_p.get("latent_dim",     8)),
+            encoder_layers = (w, w//2, w//4),
+            decoder_layers = (w//4, w//2, w),
+            dropout      = float(vae_best_p.get("dropout",      0.0)),
+            capacity     = float(vae_best_p.get("capacity",     0.0)),
+            beta         = 1.0,
+            warmup_epochs= 0,
+            score_use_robust = True,
+            cop_eps_marg = 1e-6,
+            cop_eps_corr = 1e-3,
+            n_pca_components = None,
+            score_alpha  = 0.0,
+            score_gate_q = 0.70,
+            t_df         = 8.0,
+        )
+
+        # ── Stage 2: optimise copula for each hybrid mode ────────────────────────
+        # Train the Stage-1 VAE once per (fold, seed); all Stage-2 trials of all
+        # modes reuse these frozen VAEs and refit only the copula and the gate.
+        best_params_by_mode = {}
+        studies_by_mode     = {}
+        vae_cache = None
+        if any(m != "vae" for m in modes):
+            t_cache = time.time()
+            vae_cache = build_frozen_vae_cache(vae_base_params, X_val, y_val, cv,
+                                               seed_list=optuna_seeds, device=device)
+            print(f"\n  Frozen VAEs for Stage 2: {len(vae_cache)} folds x "
+                  f"{len(optuna_seeds)} seeds ({time.time() - t_cache:.0f}s)")
+
+        for mode in modes:
+            print(f"\n{'='*60}\n  MODE: {mode.upper()}\n{'='*60}")
+
+            if mode == "vae":
+                best_params = dict(vae_base_params)
+                best_params["score_mode"] = "recon"
+                study_used  = study_vae
             else:
-                cop_best_p = study_cop.best_params.copy()
-                print(f"  Complete trials: {len(complete_cop)}/{n_trials_copula} | "
-                      f"best CV: {study_cop.best_value:.4f}")
-                print(f"  Copula params: alpha={cop_best_p.get('score_alpha','?')} | "
-                      f"gate_q={cop_best_p.get('score_gate_q','?')} | "
-                      f"n_pca={cop_best_p.get('n_pca_components','?')} | "
-                      f"t_df={cop_best_p.get('t_df','?')}")
+                print(f"  Stage 2 — copula optimisation ({n_trials_copula} trials)")
+                pruner_s2 = (optuna.pruners.NopPruner() if pruner_type == "none"
+                             else optuna.pruners.MedianPruner(
+                                 n_startup_trials=max(3, int(0.15 * n_trials_copula))))
+                study_cop = optuna.create_study(
+                    direction="maximize", pruner=pruner_s2,
+                    sampler=optuna.samplers.TPESampler(seed=OPTUNA_SAMPLER_SEED))
+                study_cop.optimize(
+                    make_objective_copula(
+                        vae_base_params, mode=mode, cache=vae_cache,
+                        n_features=n_features,
+                        image_dataset=image_dataset,
+                        metric=metric,
+                    ),
+                    n_trials=int(n_trials_copula),
+                    callbacks=[_make_trial_callback(mode)]
+                )
+                complete_cop = study_cop.get_trials(
+                    states=(optuna.trial.TrialState.COMPLETE,))
+                if not complete_cop:
+                    warnings.warn(f"[{mode}] All copula trials pruned — falling back to defaults.")
+                    cop_best_p = {}
+                else:
+                    cop_best_p = study_cop.best_params.copy()
+                    print(f"  Complete trials: {len(complete_cop)}/{n_trials_copula} | "
+                          f"best CV: {study_cop.best_value:.4f}")
+                    print(f"  Copula params: alpha={cop_best_p.get('score_alpha','?')} | "
+                          f"gate_q={cop_best_p.get('score_gate_q','?')} | "
+                          f"n_pca={cop_best_p.get('n_pca_components','?')} | "
+                          f"t_df={cop_best_p.get('t_df','?')}")
 
-            best_params = dict(vae_base_params)
-            best_params.update(cop_best_p)
-            # safe fallback if all trials were pruned
-            if best_params.get("n_pca_components") is None:
-                pca_min = 16 if image_dataset else int(vae_base_params.get("latent_dim", 8))
-                best_params["n_pca_components"] = min(pca_min, n_features)
-            study_used = study_cop
+                best_params = dict(vae_base_params)
+                best_params.update(cop_best_p)
+                if GATE_POLICY == "off":
+                    best_params["score_gate_q"] = None
+                # safe fallback if all trials were pruned
+                if best_params.get("n_pca_components") is None and _use_pca(n_features):
+                    pca_min = 16 if image_dataset else int(vae_base_params.get("latent_dim", 8))
+                    best_params["n_pca_components"] = min(pca_min, n_features)
+                study_used = study_cop
 
-        best_params_by_mode[mode] = best_params
-        studies_by_mode[mode]     = study_used
+            best_params_by_mode[mode] = best_params
+            studies_by_mode[mode]     = study_used
+
+    else:
+        print("\n  Optuna skipped — reusing fixed hyperparameters for all modes.")
+        best_params_by_mode = {m: dict(fixed_best_params[m]) for m in modes}
+        studies_by_mode     = {m: None for m in modes}
+    optuna_minutes = (time.time() - t_opt) / 60.0
 
     # ── Paired refit with shared VAE weights ─────────────────────────────────
     print(f"\n{'='*60}\n  PAIRED REFIT — {len(refit_seeds)} seeds "
           f"with shared VAE\n{'='*60}")
-    shared_payloads = refit_holdout_shared_vae(
+    shared_payloads, run_records, ablation_records = refit_holdout_shared_vae(
         best_params_by_mode=best_params_by_mode,
         X_train_inliers=X_train_inliers,
         X_holdout=X_holdout, y_holdout=y_holdout,
         seeds=refit_seeds, device=device, recall_fracs=recall_fracs,
+        X_val=X_val, ablation=ablation,
     )
 
     # ── Assemble payloads in the format expected by downstream functions ─────
@@ -1884,11 +2529,23 @@ def run_two_stage_benchmark(
             print(df_tests[cols].to_string(index=False))
 
     print(f"\nTotal Time: {(__import__('time').time()-t0)/60:.1f} min")
+    del vae_cache
+    safe_cuda_reset()
     return {
         "payloads": payloads,
         "df_tests": df_tests,
         "X_holdout": X_holdout,
         "y_holdout": y_holdout,
+        "objective": metric,
+        "n_anom_val": int(np.sum(y_val)),
+        "n_anom_holdout": int(np.sum(y_holdout)),
+        "n_train": int(len(X_train_inliers)),
+        "n_val": int(len(y_val)),
+        "n_holdout": int(len(y_holdout)),
+        "best_params_by_mode": best_params_by_mode,
+        "run_records": run_records,
+        "ablation_records": ablation_records,
+        "optuna_minutes": optuna_minutes,
     }
 
 
@@ -1897,11 +2554,14 @@ def run_two_stage_benchmark(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def plot_roc_pr(payloads, X_train_inliers, X_test, y_test,
-                split_seed, out_dir, dataset_name):
-    _, X_hold, _, y_hold = train_test_split(
-        X_test, y_test, test_size=0.50,
-        random_state=int(split_seed), stratify=y_test
-    )
+                split_seed, out_dir, dataset_name, holdout=None):
+    if holdout is not None:
+        X_hold, y_hold = holdout
+    else:
+        _, X_hold, _, y_hold = train_test_split(
+            X_test, y_test, test_size=0.50,
+            random_state=int(split_seed), stratify=y_test
+        )
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
     fig.suptitle(f"{dataset_name} — ROC and PR curves (holdout, seed=0)", fontsize=13)
 
@@ -2118,13 +2778,16 @@ def _scatter_one_mode(fig, outer_spec, col_idx, payload_mode, payloads,
 
 
 def _make_scatter_fig(payloads, X_train_inliers, X_test, y_test,
-                      split_seed, out_dir, dataset_name, lang):
+                      split_seed, out_dir, dataset_name, lang, holdout=None):
     """Generate and save the r_z vs c_z scatter figure in the specified language."""
     from scipy.stats import spearmanr
-    _, X_hold, _, y_hold = train_test_split(
-        X_test, y_test, test_size=0.50,
-        random_state=int(split_seed), stratify=y_test
-    )
+    if holdout is not None:
+        X_hold, y_hold = holdout
+    else:
+        _, X_hold, _, y_hold = train_test_split(
+            X_test, y_test, test_size=0.50,
+            random_state=int(split_seed), stratify=y_test
+        )
     L = PLOT_LABELS[lang]
     suffix = "" if lang == "pt" else f"_{lang}"
     modes_hyb = [m for m in ("hybrid_gauss", "hybrid_t", "hybrid_skew_normal", "hybrid_skew_t") if m in payloads]
@@ -2159,12 +2822,12 @@ def _make_scatter_fig(payloads, X_train_inliers, X_test, y_test,
 
 
 def plot_scatter_rz_cz(payloads, X_train_inliers, X_test, y_test,
-                        split_seed, out_dir, dataset_name):
+                        split_seed, out_dir, dataset_name, holdout=None):
     """Scatter r_z vs c_z by class — saves PT and EN versions."""
     _make_scatter_fig(payloads, X_train_inliers, X_test, y_test,
-                      split_seed, out_dir, dataset_name, lang="pt")
+                      split_seed, out_dir, dataset_name, lang="pt", holdout=holdout)
     _make_scatter_fig(payloads, X_train_inliers, X_test, y_test,
-                      split_seed, out_dir, dataset_name, lang="en")
+                      split_seed, out_dir, dataset_name, lang="en", holdout=holdout)
 
 
 def plot_baselines_comparison(payloads, baseline_results, out_dir, dataset_name):
@@ -2192,7 +2855,7 @@ def plot_baselines_comparison(payloads, baseline_results, out_dir, dataset_name)
         r1_s.append(r.get(key_r1.replace("mean","std"), np.nan))
 
     # — external baselines
-    for bname in ("iforest", "lof", "ae"):
+    for bname in BASELINE_LABELS:
         if bname not in baseline_results or not baseline_results[bname]:
             continue
         br = baseline_results[bname]
@@ -2208,7 +2871,7 @@ def plot_baselines_comparison(payloads, baseline_results, out_dir, dataset_name)
     all_colors = (
         [MODE_COLORS.get(m, "#999999") for m in ("vae", "hybrid_gauss", "hybrid_t",
          "hybrid_skew_normal", "hybrid_skew_t") if m in payloads]
-        + [BASELINE_COLORS[b] for b in ("iforest", "lof", "ae")
+        + [BASELINE_COLORS[b] for b in BASELINE_LABELS
            if b in baseline_results and baseline_results[b]]
     )
     # align lengths
@@ -2220,7 +2883,7 @@ def plot_baselines_comparison(payloads, baseline_results, out_dir, dataset_name)
 
     for _bl_lang, _bl_suffix in [("pt", ""), ("en", "_en")]:
         _BL = PLOT_LABELS[_bl_lang]
-        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+        fig, axes = plt.subplots(1, 3, figsize=(max(15, 1.3 * n + 4), 5))
         fig.suptitle(_BL["bar_title"].format(ds=dataset_name), fontsize=13)
         for ax, ym, ys, title in [
             (axes[0], auc_m, auc_s, _BL["bar_auc"]),
@@ -2250,6 +2913,37 @@ def plot_baselines_comparison(payloads, baseline_results, out_dir, dataset_name)
 # Per-dataset runner
 # ─────────────────────────────────────────────────────────────────────────────
 
+def make_summary_df(payloads, recall_fracs=(0.01, 0.05, 0.10)):
+    """
+    One row per VAE mode with mean ± std over refit seeds.
+
+    Column names follow the baseline rows appended in run_dataset:
+    *_recon_* = reconstruction-only score r_z, *_hyb_* = hybrid score.
+    """
+    rows = []
+    for mode, payload in payloads.items():
+        r = payload["refit"]
+        row = {"mode": mode}
+        for met in ("auc", "ap"):
+            for src, key in (("recon", f"recon_{met}"), ("hyb", f"hyb_{met}")):
+                row[f"{met}_{src}_mean"] = r.get(f"{key}_mean", np.nan)
+                row[f"{met}_{src}_std"]  = r.get(f"{key}_std",  np.nan)
+        for f in recall_fracs:
+            k = int(round(100 * f))
+            for src, key in (("rz", "recon"), ("hyb", "hyb")):
+                row[f"rec@{k}%_{src}_mean"] = r.get(f"{key}_recall@{k}%_mean", np.nan)
+                row[f"rec@{k}%_{src}_std"]  = r.get(f"{key}_recall@{k}%_std",  np.nan)
+        for key in ("gate_rate_norm", "gate_rate_anom", "corr_recon_copula"):
+            row[f"{key}_mean"] = r.get(f"{key}_mean", np.nan)
+            row[f"{key}_std"]  = r.get(f"{key}_std",  np.nan)
+        bp = payload.get("best_params", {})
+        for key in ("n_pca_components", "score_alpha", "score_gate_q",
+                    "score_gate_steep", "t_df", "estimate_alpha"):
+            row[key] = bp.get(key, np.nan)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def save_csvs(df_summary, df_tests, out_dir):
     df_summary.to_csv(out_dir / "metrics_summary.csv", index=False)
     df_tests[df_tests["is_primary"]].to_csv(
@@ -2261,7 +2955,7 @@ def save_csvs(df_summary, df_tests, out_dir):
 
 def run_dataset(name, X_train_inliers, X_test, y_test,
                 n_trials_vae=30, n_trials_copula=20,
-                image_dataset=False):
+                image_dataset=False, baselines=None):
     print(f"\n{'='*65}")
     print(f"  DATASET: {name.upper()}  |  image_dataset={image_dataset}")
     print(f"  inliers={X_train_inliers.shape} | test={X_test.shape} | "
@@ -2289,12 +2983,17 @@ def run_dataset(name, X_train_inliers, X_test, y_test,
         X_train_inliers, res["X_holdout"], res["y_holdout"],
         seeds=BENCHMARK_BASE["refit_seeds"],
         device=BENCHMARK_BASE["device"],
+        include=baselines,
     )
 
     df_summary = make_summary_df(res["payloads"])
     df_tests   = res["df_tests"]
     df_summary.insert(0, "dataset", name)
     df_tests.insert(0,   "dataset", name)
+    for df_ in (df_summary, df_tests):
+        df_.insert(1, "objective", res["objective"])
+    df_summary["n_anom_val"]     = res["n_anom_val"]
+    df_summary["n_anom_holdout"] = res["n_anom_holdout"]
 
     # — append baseline rows to summary
     bl_rows = []
@@ -2304,8 +3003,10 @@ def run_dataset(name, X_train_inliers, X_test, y_test,
             "dataset": name, "mode": bname,
             "auc_recon_mean": br.get("auc_mean"), "auc_recon_std": br.get("auc_std"),
             "ap_recon_mean":  br.get("ap_mean"),  "ap_recon_std":  br.get("ap_std"),
-            "rec@1%_rz_mean": br.get("rec1_mean"),"rec@5%_rz_mean": br.get("rec5_mean"),
+            "rec@1%_rz_mean": br.get("rec1_mean"),"rec@1%_rz_std": br.get("rec1_std"),
+            "rec@5%_rz_mean": br.get("rec5_mean"),
             "rec@10%_rz_mean":br.get("rec10_mean"),
+            "fit_time_s":     br.get("fit_time_mean"),
         })
     if bl_rows:
         df_summary = pd.concat([df_summary, pd.DataFrame(bl_rows)],
@@ -2336,25 +3037,503 @@ def run_dataset(name, X_train_inliers, X_test, y_test,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Entry point — edit the loader call and dataset name to run a different dataset.
+# Repeated splits: protocol, split-level inference and outputs
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Split i uses loader seed 42 + i (train/test) and split_seed 999 + i
+# (validation/holdout); split 0 is the split of the submitted manuscript.
+# Inference treats the split as the unit: for each split the metric is
+# averaged over refit seeds, and methods are compared on the paired
+# split-level differences (exact Wilcoxon + Holm, and the corrected
+# resampled t-test of Nadeau & Bengio, 2003).
+
+SPLIT_LOADER_SEED0 = 42
+SPLIT_HOLDOUT_SEED0 = 999
+
+# Protocol tune="fixed": a stratified tuning set (TUNING_FRAC of the data)
+# is set aside once, before any split, with TUNING_SEED. Optuna runs once on
+# it. The remaining data are resampled into train (70 % of the total) and
+# holdout (15 % of the total) on every split.
+TUNING_FRAC  = 0.15
+HOLDOUT_FRAC = 0.15
+TUNING_SEED  = 2024
+
+
+class _XYCaptured(Exception):
+    def __init__(self, X, y):
+        super().__init__("captured")
+        self.X, self.y = X, y
+
+
+def load_xy(name, seed=SPLIT_LOADER_SEED0):
+    """
+    Full (X, y) of a registered dataset, before any train/test split.
+
+    Every loader ends with _split_and_impute(X, y, ...). It is replaced for
+    the duration of the call by a function that returns (X, y) unchanged,
+    so the loaders' own preprocessing (label coding, subsampling, feature
+    selection) is reused as is. seed only matters for loaders that
+    subsample (KDDCup99, ADBench with n_max).
+    """
+    global _split_and_impute
+    original = _split_and_impute
+
+    def _capture(X, y, test_size=0.30, seed=42):
+        raise _XYCaptured(np.asarray(X, dtype=np.float32), np.asarray(y, dtype=int))
+
+    _split_and_impute = _capture
+    try:
+        DATASET_LOADERS[name][0](seed=int(seed))
+    except _XYCaptured as c:
+        return c.X, c.y
+    finally:
+        _split_and_impute = original
+    raise RuntimeError(f"Loader of {name!r} did not reach _split_and_impute.")
+
+
+def _impute_own_medians(X):
+    X = np.array(X, dtype=np.float32, copy=True)
+    med = np.nanmedian(X, axis=0)
+    med = np.where(np.isfinite(med), med, 0.0)
+    for j in range(X.shape[1]):
+        m = np.isnan(X[:, j])
+        if m.any():
+            X[m, j] = med[j]
+    return X
+PRIMARY_METRICS = ("ap", "recall@1%")
+HYBRID_MODES = ("hybrid_gauss", "hybrid_t", "hybrid_skew_normal", "hybrid_skew_t")
+
+
+def _baseline_records(baseline_res, seeds, recall_fracs=(0.01, 0.05, 0.10)):
+    """Long-format rows (seed, method) for the external baselines."""
+    rows = []
+    for bname, br in baseline_res.items():
+        if not br:
+            continue
+        for i, s in enumerate(seeds):
+            def _get(key):
+                lst = br.get(key, [])
+                return float(lst[i]) if i < len(lst) else np.nan
+            rows.append({"seed": int(s), "method": bname, "kind": "baseline",
+                         "ap": _get("ap_list"), "auc": _get("auc_list"),
+                         "recall@1%": _get("rec1_list"),
+                         "recall@5%": _get("rec5_list"),
+                         "recall@10%": _get("rec10_list"),
+                         "fit_time_s": br.get("fit_time_mean", np.nan)})
+    return rows
+
+
+def _nadeau_bengio(d, n_train, n_test):
+    """Corrected resampled t-test (Nadeau & Bengio, 2003), two-sided p-value."""
+    from scipy.stats import t as _t
+    d = np.asarray(d, dtype=float); d = d[np.isfinite(d)]
+    J = d.size
+    if J < 2:
+        return np.nan, np.nan
+    var = float(np.var(d, ddof=1))
+    if var <= 1e-24:
+        return np.nan, np.nan
+    se = np.sqrt((1.0 / J + n_test / max(n_train, 1)) * var)
+    tt = float(np.mean(d)) / se
+    return tt, float(2.0 * _t.sf(abs(tt), df=J - 1))
+
+
+def split_level_tests(runs, n_train, n_test, baseline="vae",
+                      metrics=("ap", "auc", "recall@1%", "recall@5%", "recall@10%")):
+    """
+    Paired split-level comparison of every method against the VAE.
+
+    For each split the metric is averaged over refit seeds; the test unit is
+    the split. Holm–Bonferroni is applied within each dataset to the
+    primary metrics (AP, Recall@1%) of the four hybrid modes (8 tests);
+    baselines form a separate Holm family (AP and Recall@1%).
+    """
+    from scipy.stats import wilcoxon as _wil
+    cols = [m for m in metrics if m in runs.columns]
+    per = runs.groupby(["split", "method"])[cols].mean()
+    splits = sorted(runs["split"].unique())
+    rows, fam_h, fam_b = [], {}, {}
+    if baseline not in runs["method"].unique():
+        return pd.DataFrame()
+    base = per.xs(baseline, level="method").reindex(splits)
+    for method in [m for m in runs["method"].unique() if m != baseline]:
+        kind = runs.loc[runs["method"] == method, "kind"].iloc[0]
+        other = per.xs(method, level="method").reindex(splits)
+        for met in cols:
+            d = (other[met] - base[met]).to_numpy(dtype=float)
+            d = d[np.isfinite(d)]
+            n = d.size
+            if n >= 2 and np.any(np.abs(d) > 1e-12):
+                try:
+                    p_w = float(_wil(d, zero_method="wilcox", alternative="two-sided").pvalue)
+                except ValueError:
+                    p_w = np.nan
+            else:
+                p_w = np.nan
+            t_nb, p_nb = _nadeau_bengio(d, n_train, n_test)
+            dm, lo, hi = bootstrap_ci(d) if n >= 2 else (float(np.mean(d)) if n else np.nan, np.nan, np.nan)
+            row = {"compare": f"{method} vs {baseline}", "method": method, "kind": kind,
+                   "metric": met, "n_splits": n,
+                   "baseline_mean": float(np.nanmean(base[met])),
+                   "method_mean": float(np.nanmean(other[met])),
+                   "delta_mean": dm, "delta_ci_lo": lo, "delta_ci_hi": hi,
+                   "prop_splits_gain": float(np.mean(d > 0)) if n else np.nan,
+                   "p_wilcoxon": p_w, "t_nadeau_bengio": t_nb, "p_nadeau_bengio": p_nb,
+                   "cohens_dz": cohens_dz(d), "is_primary": met in PRIMARY_METRICS}
+            rows.append(row)
+            if met in PRIMARY_METRICS:
+                key = f"{method}:{met}"
+                (fam_h if kind == "hybrid" else fam_b)[key] = p_w
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    adj = {**holm_bonferroni(fam_h), **holm_bonferroni(fam_b)}
+    df["p_holm"] = [adj.get(f"{m}:{k}", np.nan) if prim else np.nan
+                    for m, k, prim in zip(df["method"], df["metric"], df["is_primary"])]
+    # Holm on the Nadeau–Bengio p-values, same families.
+    fam_h_nb = {f"{r.method}:{r.metric}": r.p_nadeau_bengio for r in df.itertuples()
+                if r.is_primary and r.kind == "hybrid"}
+    fam_b_nb = {f"{r.method}:{r.metric}": r.p_nadeau_bengio for r in df.itertuples()
+                if r.is_primary and r.kind != "hybrid"}
+    adj_nb = {**holm_bonferroni(fam_h_nb), **holm_bonferroni(fam_b_nb)}
+    df["p_holm_nb"] = [adj_nb.get(f"{m}:{k}", np.nan) if prim else np.nan
+                       for m, k, prim in zip(df["method"], df["metric"], df["is_primary"])]
+    return df
+
+
+def summarise_splits(runs):
+    """Mean ± sd over splits (of the per-split seed means) for every method."""
+    num = [c for c in ("ap", "auc", "recall@1%", "recall@5%", "recall@10%",
+                       "rho_train", "rho_val", "rho_val_gated", "rho_hold",
+                       "gate_norm", "gate_anom", "skew_alpha_maxabs",
+                       "vae_fit_time_s", "copula_fit_time_s", "infer_ms_per_1k",
+                       "fit_time_s") if c in runs.columns]
+    per = runs.groupby(["method", "split"])[num].mean()
+    g = per.groupby(level="method")
+    out = g.mean().add_suffix("_mean").join(g.std(ddof=1).add_suffix("_sd"))
+    out.insert(0, "n_splits", g.size())
+    kind = runs.groupby("method")["kind"].first()
+    out.insert(0, "kind", kind)
+    return out.reset_index()
+
+
+def run_dataset_multisplit(name, n_splits=10, tune="fixed",
+                           n_trials_vae=30, n_trials_copula=20,
+                           baselines=None, ablation=True, plots=True):
+    """
+    Run the full protocol on n_splits stratified splits of one dataset.
+
+    tune = "fixed" (default): a stratified tuning set (TUNING_FRAC = 15 %)
+        is set aside once, before any split, and never enters a training set
+        or a holdout. Optuna runs once, on it. The remaining 85 % are
+        resampled on every split into train (70 % of the total) and holdout
+        (15 % of the total). Split-level tests then capture partition and
+        initialisation variability, with hyperparameters fixed in advance.
+    tune = "each": both Optuna stages are rerun on every split, using the
+        validation half of each split's test set (protocol of the
+        submitted manuscript, repeated). Most expensive.
+    tune = "once": hyperparameters tuned on split 0 are reused on the other
+        splits. Optimistic: validation points of split 0 may fall in the
+        holdout of another split. Prefer "fixed".
+
+    Writes to results/<name>/:
+        runs.csv            one row per (split, seed, method): metrics, ρ_P on
+                            train/val/val∩gate/holdout, gate rates, times,
+                            hyperparameters
+        ablation.csv        one row per (split, seed, hybrid mode, variant)
+        tests_splits.csv    split-level tests vs the VAE (Wilcoxon + Holm,
+                            Nadeau–Bengio + Holm, d_z, bootstrap CI)
+        summary_splits.csv  mean ± sd over splits per method
+        meta.json           sizes, anomaly counts per split, settings
+        split_XX/           per-split seed-level CSVs; figures for split 00
+    """
+    import json
+    loader, is_image = DATASET_LOADERS[name]
+    root = _ensure_dir(BASE_RESULTS / name)
+    seeds = BENCHMARK_BASE["refit_seeds"]
+    all_runs, all_abl, meta_splits = [], [], []
+    fixed = None
+    t_all = time.time()
+
+    tuning_info = None
+    if tune == "fixed":
+        X_all, y_all = load_xy(name)
+        X_rest, X_tune, y_rest, y_tune = train_test_split(
+            X_all, y_all, test_size=TUNING_FRAC, stratify=y_all,
+            random_state=TUNING_SEED)
+        X_tune = _impute_own_medians(X_tune)
+        holdout_frac_rest = HOLDOUT_FRAC / (1.0 - TUNING_FRAC)
+        tuning_info = {"tuning_frac": TUNING_FRAC, "tuning_seed": TUNING_SEED,
+                       "n_total": int(len(y_all)), "n_tuning": int(len(y_tune)),
+                       "n_anom_tuning": int(y_tune.sum())}
+        print(f"[fixed] {name}: n={len(y_all)} | tuning set={len(y_tune)} "
+              f"({int(y_tune.sum())} anomalies, seed {TUNING_SEED}) | "
+              f"resampled pool={len(y_rest)}")
+
+    for i in range(int(n_splits)):
+        s_tt, s_vh = SPLIT_LOADER_SEED0 + i, SPLIT_HOLDOUT_SEED0 + i
+        out_dir = _ensure_dir(root / f"split_{i:02d}")
+        CV = StratifiedKFold(n_splits=3, shuffle=True, random_state=777)
+        base = {**BENCHMARK_BASE, "split_seed": s_vh}
+        t_split = time.time()
+        if tune == "fixed":
+            print(f"\n{'#'*65}\n  {name.upper()} — split {i+1}/{n_splits} "
+                  f"(split seed {s_tt}, tuning set fixed)\n{'#'*65}")
+            X_tr, X_te, y_te = _split_and_impute(X_rest, y_rest,
+                                                 test_size=holdout_frac_rest, seed=s_tt)
+            res = run_two_stage_benchmark(
+                X_train_inliers=X_tr, X_test=X_te, y_test=y_te,
+                n_trials_vae=n_trials_vae, n_trials_copula=n_trials_copula,
+                cv_obj=CV, image_dataset=is_image,
+                fixed_best_params=fixed, ablation=ablation,
+                X_val_fixed=X_tune, y_val_fixed=y_tune, **base)
+            if fixed is None:
+                fixed = res["best_params_by_mode"]
+            s_vh = None
+        else:
+            print(f"\n{'#'*65}\n  {name.upper()} — split {i+1}/{n_splits} "
+                  f"(loader seed {s_tt}, holdout seed {s_vh})\n{'#'*65}")
+            X_tr, X_te, y_te = loader(seed=s_tt)
+            res = run_two_stage_benchmark(
+                X_train_inliers=X_tr, X_test=X_te, y_test=y_te,
+                n_trials_vae=n_trials_vae, n_trials_copula=n_trials_copula,
+                cv_obj=CV, image_dataset=is_image,
+                fixed_best_params=fixed, ablation=ablation, **base)
+            if tune == "once" and fixed is None:
+                fixed = res["best_params_by_mode"]
+
+        print(f"\n  External baselines (holdout of split {i})...")
+        baseline_res = run_baselines(X_tr, res["X_holdout"], res["y_holdout"],
+                                     seeds=seeds, device=BENCHMARK_BASE["device"],
+                                     include=baselines)
+
+        # — per-split seed-level outputs (as in the submitted version)
+        df_summary = make_summary_df(res["payloads"])
+        df_tests = res["df_tests"]
+        for df_ in (df_summary, df_tests):
+            df_.insert(0, "dataset", name); df_.insert(1, "split", i)
+        bl_rows = [{"dataset": name, "split": i, "mode": b,
+                    "ap_recon_mean": r.get("ap_mean"), "ap_recon_std": r.get("ap_std"),
+                    "auc_recon_mean": r.get("auc_mean"), "auc_recon_std": r.get("auc_std"),
+                    "rec@1%_rz_mean": r.get("rec1_mean"), "fit_time_s": r.get("fit_time_mean")}
+                   for b, r in baseline_res.items() if r]
+        if bl_rows:
+            df_summary = pd.concat([df_summary, pd.DataFrame(bl_rows)], ignore_index=True)
+        save_csvs(df_summary, df_tests, out_dir)
+
+        # — long-format records
+        stamp = {"dataset": name, "split": i, "objective": res["objective"],
+                 "n_train": res["n_train"], "n_holdout": res["n_holdout"],
+                 "n_anom_holdout": res["n_anom_holdout"]}
+        for r in res["run_records"]:
+            all_runs.append({**stamp, **r})
+        for r in _baseline_records(baseline_res, seeds):
+            all_runs.append({**stamp, **r})
+        for r in res["ablation_records"]:
+            all_abl.append({"dataset": name, "split": i, **r})
+        meta_splits.append({"split": i, "loader_seed": s_tt, "holdout_seed": s_vh,
+                            "n_train_inliers": res["n_train"], "n_val": res["n_val"],
+                            "n_holdout": res["n_holdout"],
+                            "n_anom_val": res["n_anom_val"],
+                            "n_anom_holdout": res["n_anom_holdout"],
+                            "optuna_minutes": res["optuna_minutes"],
+                            "split_minutes": (time.time() - t_split) / 60.0,
+                            "best_params": {m: {k: (v if isinstance(v, (int, float, str, type(None)))
+                                                    else str(v)) for k, v in bp.items()}
+                                            for m, bp in res["best_params_by_mode"].items()}})
+
+        if plots and i == 0:
+            kw = dict(out_dir=out_dir, dataset_name=name)
+            hold = (res["X_holdout"], res["y_holdout"])
+            plot_roc_pr(res["payloads"], X_tr, X_te, y_te, split_seed=s_vh or 0,
+                        holdout=hold, **kw)
+            plot_vae_elbo(res["payloads"], X_tr, **kw)
+            plot_copula_diagnostics(res["payloads"], X_tr, **kw)
+            plot_scatter_rz_cz(res["payloads"], X_tr, X_te, y_te, split_seed=s_vh or 0,
+                               holdout=hold, **kw)
+            plot_baselines_comparison(res["payloads"], baseline_res, **kw)
+
+        # — write cumulative outputs after every split (safe to interrupt)
+        runs = pd.DataFrame(all_runs)
+        runs.to_csv(root / "runs.csv", index=False)
+        pd.DataFrame(all_abl).to_csv(root / "ablation.csv", index=False)
+        summarise_splits(runs).to_csv(root / "summary_splits.csv", index=False)
+        n_tr = int(np.mean([m["n_train_inliers"] for m in meta_splits]))
+        n_ho = int(np.mean([m["n_holdout"] for m in meta_splits]))
+        tests = split_level_tests(runs, n_train=n_tr, n_test=n_ho)
+        if not tests.empty:
+            tests.insert(0, "dataset", name)
+            tests.to_csv(root / "tests_splits.csv", index=False)
+        with open(root / "meta.json", "w") as fh:
+            json.dump({"dataset": name, "n_splits_done": i + 1, "n_splits": n_splits,
+                       "tune": tune, "tuning": tuning_info, "objective": res["objective"],
+                       "refit_seeds": list(seeds),
+                       "optuna_seeds": list(BENCHMARK_BASE["optuna_seeds"]),
+                       "n_trials_vae": n_trials_vae, "n_trials_copula": n_trials_copula,
+                       "ablation": ablation,
+                       "pca_policy": PCA_POLICY, "no_pca_max_d": NO_PCA_MAX_D,
+                       "gate_policy": GATE_POLICY, "omega_min": OMEGA_MIN,
+                       "adbench_commit": ADBENCH_COMMIT if name in ADBENCH_FILES else None,
+                       "total_minutes": (time.time() - t_all) / 60.0,
+                       "splits": meta_splits}, fh, indent=2, default=str)
+
+    tests = pd.read_csv(root / "tests_splits.csv") if (root / "tests_splits.csv").exists() else pd.DataFrame()
+    if not tests.empty:
+        cols = ["compare", "metric", "n_splits", "delta_mean", "delta_ci_lo", "delta_ci_hi",
+                "p_wilcoxon", "p_holm", "p_nadeau_bengio", "p_holm_nb", "cohens_dz"]
+        with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 200):
+            print(f"\n{'='*65}\n  SPLIT-LEVEL TESTS — {name} ({n_splits} splits)\n{'='*65}")
+            print(tests[tests["metric"].isin(PRIMARY_METRICS)][cols].to_string(index=False))
+    print(f"\n  {name}: {(time.time() - t_all)/60:.1f} min | results in {root}")
+    return pd.DataFrame(all_runs), tests
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Dataset registry and entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
+# name: (loader, image_dataset)
+def _make_synthetic_loader(scenario):
+    def _loader(seed=42, test_size=0.30):
+        """Controlled synthetic scenario (see synthetic.py); data are fixed,
+        only the train/test split depends on seed."""
+        from synthetic import make_synthetic
+        X, y = make_synthetic(scenario)
+        X_inliers, X_test, y_test = _split_and_impute(X, y, test_size, seed)
+        print(f"[loader] synthetic/{scenario}: n={len(y)} | d={X.shape[1]} | "
+              f"inliers={X_inliers.shape[0]} | test={X_test.shape[0]} | "
+              f"anomalies test={int(y_test.sum())}")
+        return X_inliers, X_test, y_test
+    _loader.__name__ = f"load_synth_{scenario}"
+    return _loader
+
+
+DATASET_LOADERS = {
+    # datasets of the submitted manuscript
+    "unsw_backdoor":    (load_backdoor,          False),
+    "kddcup99":         (load_kddcup99,          False),
+    "annthyroid":       (load_thyroid,           False),
+    "arrhythmia":       (load_arrhythmia,        False),
+    "satellite":        (load_satellite,         False),
+    "cardiotocography": (load_cardiotocography,  False),
+    "cardiotocography_openml": (load_cardiotocography_openml, False),
+    # added in the revision (ADBench, pinned files)
+    "musk":             (load_musk,              False),
+    "census":           (load_census,            False),
+    "fraud":            (load_fraud,             False),
+    # optional ADBench extras
+    "speech":           (load_speech,            False),
+    "internetads":      (load_internetads,       False),
+    # controlled synthetic scenarios (synthetic.py)
+    "synth_shift":      (_make_synthetic_loader("shift"),    False),
+    "synth_manifold":   (_make_synthetic_loader("manifold"), False),
+    "synth_corr":       (_make_synthetic_loader("corr"),     False),
+    "synth_tail":       (_make_synthetic_loader("tail"),     False),
+}
+
+
+def run_named(name, n_trials_vae=30, n_trials_copula=20, baselines=None,
+              n_splits=1, tune="fixed", ablation=True, plots=True):
+    """Run a registered dataset (see run_dataset_multisplit)."""
+    return run_dataset_multisplit(name, n_splits=n_splits, tune=tune,
+                                  n_trials_vae=n_trials_vae,
+                                  n_trials_copula=n_trials_copula,
+                                  baselines=baselines, ablation=ablation, plots=plots)
+
+
+def _parse_args(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="Benchmark VAE + copulas. Exemplos:\n"
+                    "  python runner.py musk\n"
+                    "  python runner.py musk census --quick\n"
+                    "  python runner.py satellite --n-splits 10 --refit-seeds 2\n"
+                    "  python runner.py unsw_backdoor --trials-vae 10 --trials-copula 10 "
+                    "--refit-seeds 5 --baselines iforest copod ecod",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("datasets", nargs="*", default=["unsw_backdoor"],
+                    help=f"Um ou mais de: {', '.join(DATASET_LOADERS)}")
+    ap.add_argument("--quick", action="store_true",
+                    help="Teste rápido: 5 trials por etapa, 3 sementes de refit, "
+                         "1 semente no Optuna e baselines iforest/copod/ecod/deepsvdd.")
+    ap.add_argument("--trials-vae", type=int, default=None, help="Trials do Estágio 1 (padrão 30).")
+    ap.add_argument("--trials-copula", type=int, default=None, help="Trials do Estágio 2 por família (padrão 20).")
+    ap.add_argument("--refit-seeds", type=int, default=None, help="Número de sementes de refit (padrão 20).")
+    ap.add_argument("--optuna-seeds", type=int, default=None, help="Sementes por trial do Optuna (padrão 3).")
+    ap.add_argument("--baselines", nargs="*", default=None,
+                    help=f"Baselines a rodar (padrão: {', '.join(DEFAULT_BASELINES)}). "
+                         f"Opções: {', '.join(BASELINE_LABELS)}")
+    ap.add_argument("--device", choices=["cuda", "cpu"], default=None,
+                    help="Padrão: cuda se disponível, senão cpu.")
+    ap.add_argument("--objective", choices=["ap", "auc"], default=None,
+                    help=f"Métrica otimizada pelo Optuna nos dois estágios (padrão {OBJECTIVE_METRIC}).")
+    ap.add_argument("--n-splits", type=int, default=1,
+                    help="Número de splits estratificados (split 0 = split do artigo). "
+                         "Rodada final: 10. Padrão 1.")
+    ap.add_argument("--tune", choices=["fixed", "each", "once"], default="fixed",
+                    help="fixed (padrão): conjunto de ajuste de 15%% separado antes de "
+                         "tudo, Optuna uma vez, 85%% reamostrados em cada split. "
+                         "each: Optuna em todo split (protocolo do artigo, caro). "
+                         "once: Optuna só no split 0 (otimista, evite).")
+    ap.add_argument("--pca", choices=["auto", "always"], default="auto",
+                    help="auto (padrão): cópula sem PCA quando d <= 64, com PCA acima. "
+                         "always: PCA em todo dataset (versão submetida).")
+    ap.add_argument("--gate", choices=["off", "tuned"], default="off",
+                    help="off (padrão): s = (r_z + ω c_z)/(1 + ω), ω ∈ [0, 2]. "
+                         "tuned: gate da versão submetida, ω ∈ [0,3; 2].")
+    ap.add_argument("--no-ablation", action="store_true", help="Não roda a ablação.")
+    ap.add_argument("--no-plots", action="store_true", help="Não gera figuras.")
+    ap.add_argument("--list", action="store_true", help="Lista datasets e baselines e sai.")
+    return ap.parse_args(argv)
+
+
 if __name__ == "__main__":
-    import pandas as pd
+    args = _parse_args()
+    if args.list:
+        print("Datasets: ", ", ".join(DATASET_LOADERS))
+        print("Baselines:", ", ".join(BASELINE_LABELS))
+        raise SystemExit(0)
 
-    X_tr, X_te, y_te = load_backdoor()
+    unknown = [n for n in args.datasets if n not in DATASET_LOADERS]
+    if unknown:
+        raise SystemExit(f"Dataset(s) desconhecido(s): {unknown}. "
+                         f"Opções: {list(DATASET_LOADERS)}")
+    if args.baselines is not None:
+        bad = [b for b in args.baselines if b not in BASELINE_LABELS]
+        if bad:
+            raise SystemExit(f"Baseline(s) desconhecido(s): {bad}. "
+                             f"Opções: {list(BASELINE_LABELS)}")
 
-    res, df_summary, df_tests = run_dataset(
-        name            = "unsw_backdoor",
-        X_train_inliers = X_tr,
-        X_test          = X_te,
-        y_test          = y_te,
-        n_trials_vae    = 30,
-        n_trials_copula = 20,
-        image_dataset   = False,
-    )
+    trials_vae, trials_cop, baselines = 30, 20, args.baselines
+    if args.quick:
+        trials_vae, trials_cop = 5, 5
+        BENCHMARK_BASE.update(refit_seeds=tuple(range(3)), optuna_seeds=(0,))
+        if baselines is None:
+            baselines = ["iforest", "copod", "ecod", "deepsvdd"]
+    if args.trials_vae is not None:
+        trials_vae = args.trials_vae
+    if args.trials_copula is not None:
+        trials_cop = args.trials_copula
+    if args.refit_seeds is not None:
+        BENCHMARK_BASE["refit_seeds"] = tuple(range(args.refit_seeds))
+    if args.optuna_seeds is not None:
+        BENCHMARK_BASE["optuna_seeds"] = tuple(range(args.optuna_seeds))
+    BENCHMARK_BASE["device"] = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if args.objective is not None:
+        OBJECTIVE_METRIC = args.objective
+    PCA_POLICY = args.pca
+    GATE_POLICY = args.gate
 
-    with pd.option_context("display.float_format", "{:.4f}".format,
-                           "display.max_columns", 30):
-        print(df_summary.to_string(index=False))
-    print("\nResults saved to:", BASE_RESULTS / "unsw_backdoor")
+    print(f"[config] pca={PCA_POLICY} (no PCA when d <= {NO_PCA_MAX_D}) | "
+          f"gate={GATE_POLICY} (omega >= {OMEGA_MIN if GATE_POLICY == 'off' else 0.3}) | datasets={args.datasets} | trials VAE/cópula={trials_vae}/{trials_cop} | "
+          f"refit_seeds={len(BENCHMARK_BASE['refit_seeds'])} | "
+          f"optuna_seeds={len(BENCHMARK_BASE['optuna_seeds'])} | "
+          f"device={BENCHMARK_BASE['device']} | objective={OBJECTIVE_METRIC} | "
+          f"splits={args.n_splits} (tune={args.tune}) | ablation={not args.no_ablation} | "
+          f"baselines={baselines or list(DEFAULT_BASELINES)}")
+
+    for name in args.datasets:
+        run_named(name, n_trials_vae=trials_vae, n_trials_copula=trials_cop,
+                  baselines=baselines, n_splits=args.n_splits, tune=args.tune,
+                  ablation=not args.no_ablation, plots=not args.no_plots)
+    print("\nPara as tabelas entre datasets: python analyze_results.py")

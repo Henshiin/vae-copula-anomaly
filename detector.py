@@ -8,7 +8,10 @@ VAE : torch.nn.Module
 GaussianCopulaSklar, StudentTCopulaSklar : SklarCopulaBase
     Elliptical copulas fitted on reconstruction residuals.
 SkewNormalCopulaSklar, SkewTCopulaSklar : SklarCopulaBase
-    Asymmetric copulas for datasets with tail asymmetry.
+    Asymmetric copulas built from the Azzalini skew-normal / skew-t
+    (marginal quantiles with shape α*, so the density is a valid copula).
+PCAReducedCopula
+    Residual pipeline: PCA → clipping (bounds frozen at fit) → ECDF → copula.
 TabularVAEDetector
     End-to-end detector: trains VAE on inliers, fits copula on residuals,
     and produces a hybrid anomaly score via an adaptive sigmoid gate.
@@ -30,7 +33,7 @@ from sklearn.decomposition import PCA
 from tqdm.auto import tqdm
 
 from scipy.stats import norm, t as student_t, kendalltau
-from scipy.special import gammaln, expit
+from scipy.special import gammaln, expit, logit
 from scipy.optimize import minimize_scalar, minimize
 from scipy.linalg import cho_factor, cho_solve
 
@@ -215,17 +218,13 @@ def vae_loss(x: torch.Tensor, x_recon: torch.Tensor,
 #  Copula numerical utilities
 # ══════════════════════════════════════════════════════════════
 
-def _tail_clip(Z: np.ndarray, sigma: float = 6.0) -> np.ndarray:
+class _TailClipper:
     """
-    Clipa cada coluna de Z a ±sigma · MAD_j (escala gaussiana).
+    Clip each column of Z to median_j ± sigma · 1.4826 · MAD_j.
 
-    Preserva ~99.9999% da distribuição normal, elimina outliers
-    que causariam NLL infinita via norm.ppf(u) → ±∞.
-    """
-
-    # depois
-    """
-    Clip each column of Z to ±sigma · MAD_j (Gaussian scale).
+    The bounds are estimated once, on the training residuals passed to
+    fit(), and frozen. transform() reuses them, so the score of a test
+    point never depends on the other points scored with it.
 
     Retains ~99.9999 % of a normal distribution while removing outliers
     that would cause infinite NLL via norm.ppf(u) → ±∞. The factor 1.4826
@@ -233,26 +232,34 @@ def _tail_clip(Z: np.ndarray, sigma: float = 6.0) -> np.ndarray:
 
     Parameters
     ----------
-    Z : ndarray, shape (n, k)
-        Residual matrix.
     sigma : float
         Clip threshold in MAD units. Set to 0 or negative to disable.
-
-    Returns
-    -------
-    ndarray, shape (n, k)
-        Clipped copy of Z.
     """
-    if sigma <= 0:
-        return Z
-    Z   = Z.copy()
-    med = np.median(Z, axis=0)
-    mad = np.median(np.abs(Z - med), axis=0)
-    mad = np.where(mad < 1e-10, 1e-10, mad)
-    scale = 1.4826 * mad                        # consistent estimator of σ under normality
-    lo = med - sigma * scale
-    hi = med + sigma * scale
-    return np.clip(Z, lo, hi)
+
+    def __init__(self, sigma: float = 6.0):
+        self.sigma = float(sigma)
+        self.lo_: Optional[np.ndarray] = None
+        self.hi_: Optional[np.ndarray] = None
+
+    def fit(self, Z: np.ndarray) -> "_TailClipper":
+        Z = np.asarray(Z, dtype=np.float64)
+        if self.sigma <= 0:
+            return self
+        med = np.median(Z, axis=0)
+        mad = np.median(np.abs(Z - med), axis=0)
+        mad = np.where(mad < 1e-10, 1e-10, mad)
+        scale = 1.4826 * mad                    # consistent estimator of σ under normality
+        self.lo_ = med - self.sigma * scale
+        self.hi_ = med + self.sigma * scale
+        return self
+
+    def transform(self, Z: np.ndarray) -> np.ndarray:
+        Z = np.asarray(Z, dtype=np.float64)
+        if self.sigma <= 0:
+            return Z
+        if self.lo_ is None:
+            raise RuntimeError("_TailClipper has not been fitted yet.")
+        return np.clip(Z, self.lo_, self.hi_)
 
 
 def _kendall_tau_matrix(Y: np.ndarray) -> np.ndarray:
@@ -299,9 +306,19 @@ class ECDFMarginals:
     """
     Empirical marginal CDFs via the Hazen plotting position.
 
-    The Hazen estimator maps rank r (0-based) to u = (r + 0.5) / n,
-    clipped to [eps, 1 - eps] to avoid u = 0 or u = 1, which would
-    produce infinite values after the probability-integral transform.
+    With ranks r = 1, …, n of the training values (mid-ranks for ties), the
+    Hazen estimator is u = (r − 0.5) / n, so the training pseudo-observations
+    lie in [0.5/n, 1 − 0.5/n].
+
+    A new value is mapped to the same scale by its (mid-)rank among the
+    training values, and the result is bounded to [0.5/n, 1 − 0.5/n]: a value
+    beyond the training range receives the plotting position of the most
+    extreme training value. The ECDF therefore never extrapolates; without
+    this bound such a value would jump to u = 1 − eps (eps ≈ 1e-6), a point
+    where the copula was never fitted and whose density is set by the
+    parametric tail alone. How far a residual lies beyond the training range
+    is already measured by the reconstruction score r_z; the copula score is
+    meant to measure the dependence pattern. eps is kept as an outer guard.
     """
 
     def __init__(self, Z_sorted_T: np.ndarray, n: int, eps: float = _EPS_MARG):
@@ -332,14 +349,17 @@ class ECDFMarginals:
         n, k = Z.shape
         if self.Z_sorted_T.shape[0] != k:
             raise ValueError("Z column count does not match fitted marginals.")
-        U = np.empty_like(Z)
+        U  = np.empty_like(Z)
+        lo = max(self.eps, 0.5 / self.n)          # Hazen position of the minimum
+        hi = 1.0 - lo                             # … and of the maximum
         for j in range(k):
             xs = self.Z_sorted_T[j]
             # mid-rank: r = (left_rank + right_rank) / 2 = rank_0based + 0.5
             r  = 0.5 * (np.searchsorted(xs, Z[:, j], "left") +
                          np.searchsorted(xs, Z[:, j], "right"))
-            # Hazen: u = r / n = (rank_0based + 0.5) / n
-            U[:, j] = np.clip(r / self.n, self.eps, 1.0 - self.eps)
+            # Hazen: u = r / n = (rank_1based − 0.5) / n, bounded to the
+            # training range (no extrapolation beyond the sample).
+            U[:, j] = np.clip(r / self.n, lo, hi)
         return U
 
 
@@ -483,6 +503,141 @@ def _dst_logpdf(x: np.ndarray, alpha: float, nu: float) -> np.ndarray:
 
 
 # ══════════════════════════════════════════════════════════════
+#  Univariate skew marginals: CDF and quantile
+# ══════════════════════════════════════════════════════════════
+#
+# A skew-normal or skew-t copula needs the quantile function of the
+# univariate marginals of SN_k(0, R, α) / ST_k(0, R, α, ν). Those
+# marginals are SN(0, 1, α*_j) / ST(0, 1, α*_j, ν) with
+#
+#     δ = R α / √(1 + αᵀ R α),    α*_j = δ_j / √(1 − δ_j²)
+#
+# (Azzalini & Capitanio, 1999, 2003). Neither quantile has a closed form.
+# Writing x = G⁻¹(q), where G is the base CDF (Φ or t_ν), the skew CDF is
+#
+#     F(x) = ∫_0^{G(x)} h(G⁻¹(q)) dq,   h(s) = f_skew(s) / f_base(s) ∈ [0, 2],
+#
+# with h(s) = 2 Φ(a s) (skew-normal) or 2 T_{ν+1}(a s √((ν+1)/(ν+s²)))
+# (skew-t). The integrand is bounded and smooth, so F is integrated
+# accurately on a grid uniform in logit(q), in log space, from both tails
+# (left mass L and right mass R = 1 − F), and the quantile is obtained by
+# interpolating x against logit F = log L − log R.
+
+_ELL_GRID   = np.linspace(-30.0, 30.0, 4001)          # logit(q) grid
+_Q_GRID     = expit(_ELL_GRID)
+_LOG_Q      = -np.logaddexp(0.0, -_ELL_GRID)          # log q
+_LOG_1MQ    = -np.logaddexp(0.0, _ELL_GRID)           # log(1 − q)
+_ALPHA_STAR_MAX = 20.0                                 # |α*_j| cap (δ_j ≈ ±0.9988)
+_THETA_MAX  = float(np.arcsinh(_ALPHA_STAR_MAX))
+_THETA_GRID = np.linspace(-_THETA_MAX, _THETA_MAX, 241)  # grid in asinh(α*)
+
+
+def _base_x_grid(family: str, nu: float) -> np.ndarray:
+    """x = G⁻¹(q) on the logit grid, for G = Φ ('normal') or t_ν ('t')."""
+    if family == "normal":
+        return norm.ppf(_Q_GRID)
+    return student_t.ppf(_Q_GRID, df=nu)
+
+
+def _skew_log_h(s: np.ndarray, a: float, family: str, nu: float) -> np.ndarray:
+    """log h(s) = log f_skew(s; a) − log f_base(s)."""
+    if family == "normal":
+        return np.log(2.0) + norm.logcdf(a * s)
+    arg = a * s * np.sqrt((nu + 1.0) / (nu + s * s))
+    return np.log(2.0) + student_t.logcdf(arg, df=nu + 1.0)
+
+
+def _skew_logit_cdf_grid(a: float, family: str, nu: float,
+                         x_grid: np.ndarray) -> np.ndarray:
+    """
+    logit F(x_grid) for the univariate skew marginal with shape a.
+
+    The integral over q is taken in the logit variable ℓ (dq = q(1−q) dℓ)
+    with the trapezoidal rule in log space. The mass beyond each end of the
+    grid (q < 9e-14 or q > 1 − 9e-14) is approximated by h · q at that end.
+    """
+    d     = _ELL_GRID[1] - _ELL_GRID[0]
+    log_g = _skew_log_h(x_grid, a, family, nu) + _LOG_Q + _LOG_1MQ
+    seg   = np.log(0.5 * d) + np.logaddexp(log_g[:-1], log_g[1:])
+
+    left0  = log_g[0]  - _LOG_1MQ[0]                   # ≈ log(h(x_0) q_0)
+    rightN = log_g[-1] - _LOG_Q[-1]                    # ≈ log(h(x_N) (1 − q_N))
+
+    log_L = np.logaddexp.accumulate(np.concatenate([[left0], seg]))
+    log_R = np.logaddexp.accumulate(np.concatenate([[rightN], seg[::-1]]))[::-1]
+
+    lf = log_L - log_R
+    # Guard against flat stretches from floating-point saturation.
+    return np.maximum.accumulate(lf + 1e-12 * np.arange(lf.size))
+
+
+def _skew_quantile(U: np.ndarray, a: float, family: str, nu: float,
+                   x_grid: np.ndarray,
+                   lf_grid: Optional[np.ndarray] = None) -> np.ndarray:
+    """Quantile of SN(0, 1, a) or ST(0, 1, a, ν) at probabilities U."""
+    if lf_grid is None:
+        lf_grid = _skew_logit_cdf_grid(a, family, nu, x_grid)
+    return np.interp(logit(U), lf_grid, x_grid)
+
+
+def _alpha_star(R: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """
+    Shape parameters of the univariate marginals of SN_k(0, R, α)
+    (also of ST_k(0, R, α, ν)), capped at ±_ALPHA_STAR_MAX.
+    """
+    Ra    = R @ alpha
+    delta = Ra / np.sqrt(1.0 + float(alpha @ Ra))
+    delta = np.clip(delta, -0.999999, 0.999999)
+    a_st  = delta / np.sqrt(1.0 - delta ** 2)
+    return np.clip(a_st, -_ALPHA_STAR_MAX, _ALPHA_STAR_MAX)
+
+
+def _skew_log_marginal(Y: np.ndarray, a_star: np.ndarray,
+                       family: str, nu: float) -> np.ndarray:
+    """Σ_j log f_1(y_j; α*_j) — the copula denominator."""
+    out = np.zeros(Y.shape[0])
+    for j in range(Y.shape[1]):
+        if family == "normal":
+            out += _dsn_logpdf(Y[:, j], a_star[j])
+        else:
+            out += _dst_logpdf(Y[:, j], a_star[j], nu)
+    return out
+
+
+def _skew_quantile_table(u_unique: np.ndarray, family: str, nu: float,
+                         x_grid: np.ndarray) -> np.ndarray:
+    """
+    Quantiles of the skew marginal at the fixed probabilities u_unique,
+    for every shape a = sinh(θ) on _THETA_GRID. Shape (len(_THETA_GRID), m).
+
+    During MLE the training probabilities U do not change, so this table
+    replaces one numerical inversion per likelihood evaluation by a linear
+    interpolation in θ = asinh(α*).
+    """
+    lu  = logit(u_unique)
+    tab = np.empty((_THETA_GRID.size, u_unique.size), dtype=np.float32)
+    for i, th in enumerate(_THETA_GRID):
+        lf     = _skew_logit_cdf_grid(float(np.sinh(th)), family, nu, x_grid)
+        tab[i] = np.interp(lu, lf, x_grid)
+    return tab
+
+
+def _skew_quantile_lookup(tab: np.ndarray, idx: np.ndarray,
+                          a_star: np.ndarray) -> np.ndarray:
+    """Y[:, j] = quantile at U[:, j] for shape a_star[j], read from tab."""
+    step = _THETA_GRID[1] - _THETA_GRID[0]
+    th   = np.clip(np.arcsinh(a_star), -_THETA_MAX, _THETA_MAX)
+    pos  = (th + _THETA_MAX) / step
+    i0   = np.clip(np.floor(pos).astype(int), 0, _THETA_GRID.size - 2)
+    w    = pos - i0
+    Y    = np.empty(idx.shape, dtype=np.float64)
+    for j in range(idx.shape[1]):
+        Y[:, j] = ((1.0 - w[j]) * tab[i0[j], idx[:, j]]
+                   + w[j] * tab[i0[j] + 1, idx[:, j]])
+    return Y
+
+
+# ══════════════════════════════════════════════════════════════
 #  Multivariate skew densities (copula kernels)
 # ══════════════════════════════════════════════════════════════
 
@@ -593,77 +748,192 @@ def _estimate_alpha_marginal(Y: np.ndarray) -> np.ndarray:
     return alpha
 
 
-def _estimate_alpha_mle(Y: np.ndarray, L: np.ndarray,
-                        logdet_R: float,
-                        alpha_init: np.ndarray,
-                        family: str = "normal",
-                        nu: float = 8.0,
-                        alpha_bound: float = 3.0,
-                        l2_penalty: float = 0.05) -> np.ndarray:
+def _skew_mle_table(U: np.ndarray, family: str, nu: float) -> tuple:
+    """Quantile table and index map used by the MLE (built once per fit)."""
+    x_grid = _base_x_grid(family, nu)
+    u_unique, inv = np.unique(U, return_inverse=True)
+    idx = np.asarray(inv).reshape(U.shape)
+    return _skew_quantile_table(u_unique, family, nu, x_grid), idx
+
+
+def _skew_mean_factor(family: str, nu: float) -> float:
+    """b such that E[Z_j] = b δ_j for SN(0,1,α*_j) / ST(0,1,α*_j,ν)."""
+    if family == "normal":
+        return float(np.sqrt(2.0 / np.pi))
+    return float(np.sqrt(nu / np.pi)
+                 * np.exp(gammaln((nu - 1.0) / 2.0) - gammaln(nu / 2.0)))
+
+
+def _skew_params_from_delta(delta: np.ndarray, Y: np.ndarray, family: str,
+                            nu: float, eps_corr: float):
     """
-    Refine α by penalised conditional MLE with R held fixed.
+    Scale matrix and slant vector implied by δ and the marginal-scale scores Y.
 
-    Minimises:
-        -Σ log c(uᵢ) / n  +  λ ‖α‖²
+    For Z ~ SN_k(0, Ω̄, α):     Cov(Z) = Ω̄ − b² δ δᵀ,             b² = 2/π
+    For Z ~ ST_k(0, Ω̄, α, ν):  Cov(Z) = ν/(ν−2) Ω̄ − b_ν² δ δᵀ
+    and α = Ω̄⁻¹ δ / √(1 − δᵀ Ω̄⁻¹ δ)  (Azzalini & Capitanio, 1999, 2003).
 
-    using L-BFGS-B with per-component bounds [-alpha_bound, alpha_bound].
-    L2 regularisation prevents degenerate solutions (α → ∞) when the
-    likelihood surface is flat. Two starting points are tried (moments
-    initialisation and zero vector); the one with lower objective is returned.
+    Returns (R, L, logdet_R, alpha), or None when δ is not admissible
+    (δᵀ Ω̄⁻¹ δ ≥ 1).
+    """
+    k     = Y.shape[1]
+    C     = np.cov(Y, rowvar=False, bias=False)
+    b     = _skew_mean_factor(family, nu)
+    Omega = C + b * b * np.outer(delta, delta)
+    if family != "normal":
+        Omega = Omega * (nu - 2.0) / nu
+    R = _cov_to_corr(Omega)
+    R = _cov_to_corr((1.0 - eps_corr) * R + eps_corr * np.eye(k))
+    try:
+        L = np.linalg.cholesky(R)
+    except np.linalg.LinAlgError:
+        return None
+    Rinv_d = _solve_via_chol(L, delta)
+    q = float(delta @ Rinv_d)
+    if not np.isfinite(q) or q >= 1.0 - 1e-6:
+        return None
+    alpha = Rinv_d / np.sqrt(1.0 - q)
+    return R, L, _logdet_from_chol(L), alpha
 
-    Parameters
-    ----------
-    Y : ndarray, shape (n, k)
-        Probability-integral-transformed training data.
-    L : ndarray, shape (k, k)
-        Lower Cholesky factor of R.
-    logdet_R : float
-    alpha_init : ndarray, shape (k,)
-        Initial guess from _estimate_alpha_marginal.
-    family : {'normal', 't'}
-    nu : float
-        Degrees of freedom (used only when family='t').
-    alpha_bound : float
-        Per-component absolute bound.
-    l2_penalty : float
-        L2 regularisation weight.
+
+class _StudentTLogCDF(torch.autograd.Function):
+    """log T_df(x) with its exact derivative t_df(x) / T_df(x) (scipy inside)."""
+
+    @staticmethod
+    def forward(ctx, x, df):
+        xn  = x.detach().cpu().numpy()
+        val = student_t.logcdf(xn, df=df)
+        der = np.exp(student_t.logpdf(xn, df=df) - val)
+        ctx.save_for_backward(torch.from_numpy(der))
+        return torch.from_numpy(val)
+
+    @staticmethod
+    def backward(ctx, g):
+        (der,) = ctx.saved_tensors
+        return g * der, None
+
+
+def _estimate_skew_mle(U: np.ndarray, delta_init: np.ndarray,
+                       family: str = "normal",
+                       nu: float = 8.0,
+                       eps_corr: float = _EPS_CORR,
+                       delta_bound: float = 0.98,
+                       l2_penalty: float = 0.05):
+    """
+    Estimate (R, α) of the skew copula by maximum pseudo-likelihood in δ.
+
+    The copula is parameterised by δ ∈ (−1, 1)^k. Given δ:
+      * the marginal shapes are α*_j = δ_j / √(1 − δ_j²), so the
+        marginal-scale scores y_j = F_1⁻¹(u_j; α*_j) depend on δ_j only;
+      * the scale matrix R is obtained by moments from Cov(y) and δ, and
+        α = R⁻¹δ / √(1 − δᵀR⁻¹δ) (see _skew_params_from_delta).
+    The objective is
+
+        ( −Σ log c(uᵢ; R(δ), α(δ))  +  λ ‖α(δ)‖² ) / n,
+
+    minimised with L-BFGS-B, |δ_j| ≤ delta_bound, using the exact gradient
+    (torch autograd, float64). The ridge term acts on the total
+    log-likelihood, so its weight vanishes as n grows; a per-observation
+    penalty of the same size would dominate the likelihood gain and shrink
+    α to 0.
+
+    Profiling R this way avoids the bias of fixing R at the correlation of
+    Φ⁻¹(U) or t_ν⁻¹(U), which absorbs the dependence induced by α and also
+    drives the α estimate to 0. Since δ = 0 is a stationary point (zero
+    gradient), the optimiser starts from three non-zero points (moments
+    initialisation and two fixed patterns); δ = 0 stays as a candidate.
 
     Returns
     -------
-    ndarray, shape (k,)
-        Estimated skewness vector.
+    R, L, logdet_R, alpha
     """
-    n, k = Y.shape
+    n, k = U.shape
+    tab, idx = _skew_mle_table(U, family, nu)
+    tab_t  = torch.from_numpy(tab.astype(np.float64))
+    idx_t  = torch.from_numpy(idx.astype(np.int64))
+    step   = float(_THETA_GRID[1] - _THETA_GRID[0])
+    b2     = _skew_mean_factor(family, nu) ** 2
+    eye    = torch.eye(k, dtype=torch.float64)
+    LOG2, LOG2PI = float(np.log(2.0)), float(np.log(2.0 * np.pi))
+    BAD    = 1e6
 
-    def neg_loglik(alpha_flat):
-        alpha = alpha_flat.reshape(k)
+    if family != "normal":
+        c_k = float(gammaln((nu + k) / 2.0) - gammaln(nu / 2.0)
+                    - (k / 2.0) * np.log(nu * np.pi))
+        c_1 = float(gammaln((nu + 1.0) / 2.0) - gammaln(nu / 2.0)
+                    - 0.5 * np.log(nu * np.pi))
+
+    def objective(delta_np):
+        d  = torch.tensor(delta_np, dtype=torch.float64, requires_grad=True)
+        # Quantiles from the table: θ = asinh(α*_j) = atanh(δ_j).
+        pos = (torch.atanh(d) + _THETA_MAX) / step
+        i0  = torch.clamp(torch.floor(pos.detach()), 0, _THETA_GRID.size - 2).long()
+        w   = pos - i0
+        Y   = ((1.0 - w) * tab_t[i0.unsqueeze(0), idx_t]
+               + w * tab_t[(i0 + 1).unsqueeze(0), idx_t])
+        a_star = d / torch.sqrt(1.0 - d * d)
+
+        # R and α implied by δ (moments).
+        Omega = torch.cov(Y.T) + b2 * torch.outer(d, d)
+        if family != "normal":
+            Omega = Omega * (nu - 2.0) / nu
+        sd = torch.sqrt(torch.diagonal(Omega))
+        R  = (1.0 - eps_corr) * Omega / torch.outer(sd, sd) + eps_corr * eye
+        L, info = torch.linalg.cholesky_ex(R)
+        if int(info) != 0:
+            return BAD, np.zeros(k)
+        Rinv_d = torch.cholesky_solve(d.unsqueeze(1), L).squeeze(1)
+        q = torch.dot(d, Rinv_d)
+        if not bool(q < 1.0 - 1e-6):
+            return BAD, np.zeros(k)
+        alpha  = Rinv_d / torch.sqrt(1.0 - q)
+        logdet = 2.0 * torch.sum(torch.log(torch.diagonal(L)))
+        V = torch.cholesky_solve(Y.T, L).T
+        Q = torch.sum(Y * V, dim=1)
+
         if family == "normal":
-            ll = _msn_logpdf(Y, L, logdet_R, alpha)
+            log_joint = (LOG2 - 0.5 * k * LOG2PI - 0.5 * logdet - 0.5 * Q
+                         + torch.special.log_ndtr(Y @ alpha))
+            log_marg  = (LOG2 - 0.5 * LOG2PI - 0.5 * Y * Y
+                         + torch.special.log_ndtr(a_star * Y))
         else:
-            ll = _mst_logpdf(Y, L, logdet_R, alpha, nu)
-        for j in range(k):
-            if family == "normal":
-                ll -= _dsn_logpdf(Y[:, j], alpha[j])
-            else:
-                ll -= _dst_logpdf(Y[:, j], alpha[j], nu)
+            arg_j = (Y @ alpha) * torch.sqrt((nu + k) / (nu + Q))
+            log_joint = (LOG2 + c_k - 0.5 * logdet
+                         - ((nu + k) / 2.0) * torch.log1p(Q / nu)
+                         + _StudentTLogCDF.apply(arg_j, nu + k))
+            arg_m = a_star * Y * torch.sqrt((nu + 1.0) / (nu + Y * Y))
+            log_marg  = (LOG2 + c_1 - ((nu + 1.0) / 2.0) * torch.log1p(Y * Y / nu)
+                         + _StudentTLogCDF.apply(arg_m, nu + 1.0))
 
-        return -np.sum(ll) / n + l2_penalty * np.sum(alpha ** 2)
+        ll  = log_joint - torch.sum(log_marg, dim=1)
+        val = (-torch.sum(ll) + l2_penalty * torch.sum(alpha * alpha)) / n
+        if not torch.isfinite(val):
+            return BAD, np.zeros(k)
+        val.backward()
+        return float(val.detach()), d.grad.numpy().copy()
 
-    bounds = [(-alpha_bound, alpha_bound)] * k
-
-    alpha_init = np.clip(alpha_init, -alpha_bound * 0.9, alpha_bound * 0.9)
-
-    best_val = np.inf
-    best_alpha = alpha_init.copy()
-    for init in [alpha_init, np.zeros(k)]:
-        result = minimize(neg_loglik, init, method="L-BFGS-B",
-                          bounds=bounds,
-                          options={"maxiter": 200, "ftol": 1e-8})
+    bounds = [(-delta_bound, delta_bound)] * k
+    d0 = np.clip(delta_init, -0.9 * delta_bound, 0.9 * delta_bound)
+    if np.max(np.abs(d0)) < 1e-2:
+        d0 = d0 + 0.05
+    alt_sign = np.where(np.arange(k) % 2 == 0, 1.0, -1.0)
+    starts = [d0, np.full(k, 0.1), 0.1 * alt_sign]
+    best_delta = np.zeros(k)
+    best_val   = objective(best_delta)[0]
+    for init in starts:
+        result = minimize(objective, init, jac=True, method="L-BFGS-B",
+                          bounds=bounds, options={"maxiter": 200, "ftol": 1e-9})
         if result.fun < best_val:
-            best_val = result.fun
-            best_alpha = result.x.copy()
+            best_val, best_delta = result.fun, result.x.copy()
 
-    return best_alpha
+    a_star = best_delta / np.sqrt(1.0 - best_delta ** 2)
+    Y      = _skew_quantile_lookup(tab, idx, a_star)
+    params = _skew_params_from_delta(best_delta, Y, family, nu, eps_corr)
+    if params is None:                       # fall back to the symmetric copula
+        Y0 = _skew_quantile_lookup(tab, idx, np.zeros(k))
+        params = _skew_params_from_delta(np.zeros(k), Y0, family, nu, eps_corr)
+    return params
+
 
 
 # ══════════════════════════════════════════════════════════════
@@ -709,6 +979,7 @@ class GaussianCopulaSklar(SklarCopulaBase):
         self.eps_corr        = float(eps_corr)
         self.tail_clip_sigma = float(tail_clip_sigma)
         # Estado pós-fit
+        self.clip_: Optional[_TailClipper]  = None
         self.marg_: Optional[ECDFMarginals] = None
         self.k_:    Optional[int]   = None
         self.R_:    Optional[np.ndarray] = None
@@ -725,7 +996,8 @@ class GaussianCopulaSklar(SklarCopulaBase):
             raise ValueError("Too few samples to fit the copula (n < 5).")
         self.k_ = k
 
-        Z_clipped  = _tail_clip(Z, self.tail_clip_sigma)
+        self.clip_ = _TailClipper(self.tail_clip_sigma).fit(Z)
+        Z_clipped  = self.clip_.transform(Z)
         self.marg_ = ECDFMarginals.fit(Z_clipped, self.eps_marg)
         U = self.marg_.cdf(Z_clipped)
         Y = norm.ppf(U)
@@ -745,7 +1017,7 @@ class GaussianCopulaSklar(SklarCopulaBase):
         Z = np.asarray(Z, dtype=np.float64)
         if self.marg_ is None:
             raise RuntimeError("Copula has not been fitted yet.")
-        Z_clipped = _tail_clip(Z, self.tail_clip_sigma)
+        Z_clipped = self.clip_.transform(Z)   # bounds frozen at fit()
         U = self.marg_.cdf(Z_clipped)
         Y = norm.ppf(U)
 
@@ -779,6 +1051,7 @@ class StudentTCopulaSklar(SklarCopulaBase):
         self.eps_marg        = float(eps_marg)
         self.eps_corr        = float(eps_corr)
         self.tail_clip_sigma = float(tail_clip_sigma)
+        self.clip_: Optional[_TailClipper]  = None
         self.marg_: Optional[ECDFMarginals] = None
         self.k_:    Optional[int]   = None
         self.R_:    Optional[np.ndarray] = None
@@ -795,14 +1068,15 @@ class StudentTCopulaSklar(SklarCopulaBase):
             raise ValueError("Too few samples to fit the copula (n < 5).")
         self.k_ = k
 
-        Z_clipped  = _tail_clip(Z, self.tail_clip_sigma)
+        self.clip_ = _TailClipper(self.tail_clip_sigma).fit(Z)
+        Z_clipped  = self.clip_.transform(Z)
         self.marg_ = ECDFMarginals.fit(Z_clipped, self.eps_marg)
         U = self.marg_.cdf(Z_clipped)
         Y = student_t.ppf(U, df=self.df)
 
         tau_mat = _kendall_tau_matrix(Y)
         R       = _kendall_to_pearson(tau_mat)
-        R       = _cov_to_corr(R + self.eps_corr * np.eye(k))
+        R       = _cov_to_corr((1.0 - self.eps_corr) * R + self.eps_corr * np.eye(k))
 
         self.R_        = R
         self.L_        = _safe_cholesky(R)
@@ -818,7 +1092,7 @@ class StudentTCopulaSklar(SklarCopulaBase):
         nu = self.df
         k  = self.k_
 
-        Z_clipped = _tail_clip(Z, self.tail_clip_sigma)
+        Z_clipped = self.clip_.transform(Z)   # bounds frozen at fit()
         U = self.marg_.cdf(Z_clipped)
         Y = student_t.ppf(U, df=nu)
 
@@ -840,31 +1114,155 @@ class StudentTCopulaSklar(SklarCopulaBase):
 
 
 # ══════════════════════════════════════════════════════════════
+#  Skew copulas — shared base
+# ══════════════════════════════════════════════════════════════
+
+class _SkewCopulaBase(SklarCopulaBase):
+    """
+    Shared machinery of the skew-normal and skew-t copulas.
+
+    Copula density (Sklar's theorem applied to SN_k / ST_k):
+
+        c(u) = f_k(y; R, α) / ∏_j f_1(y_j; α*_j),   y_j = F_1⁻¹(u_j; α*_j)
+
+    where f_k is the k-variate skew density, f_1(·; α*_j) its j-th univariate
+    marginal and α* = _alpha_star(R, α). Using the marginal quantile F_1⁻¹
+    (not Φ⁻¹ or t_ν⁻¹) and the marginal shape α*_j (not α_j) is what makes c
+    a valid copula: it integrates to 1 and has uniform marginals.
+
+    Estimation: (1) initial R from the base scores G⁻¹(U) — Pearson on Φ⁻¹(U)
+    for the skew-normal, Kendall τ on t_ν⁻¹(U) for the skew-t — used only to
+    build a moments starting point for α; (2) (R, α) by penalised maximum
+    pseudo-likelihood in δ, with R profiled by moments (_estimate_skew_mle).
+    With estimate_alpha='moments', R from (1) and the moments α are kept.
+    """
+
+    _family = "normal"
+
+    def _init_common(self, eps_marg, eps_corr, tail_clip_sigma, estimate_alpha):
+        self.eps_marg        = float(eps_marg)
+        self.eps_corr        = float(eps_corr)
+        self.tail_clip_sigma = float(tail_clip_sigma)
+        self.estimate_alpha  = str(estimate_alpha).lower()
+        # Post-fit state
+        self.clip_: Optional[_TailClipper]  = None
+        self.marg_: Optional[ECDFMarginals] = None
+        self.k_:    Optional[int]   = None
+        self.R_:    Optional[np.ndarray] = None
+        self.L_:    Optional[np.ndarray] = None
+        self.logdet_R_: Optional[float]  = None
+        self.alpha_: Optional[np.ndarray] = None
+        self.alpha_star_: Optional[np.ndarray] = None
+        self.cond_: Optional[float]      = None
+        self._x_grid:   Optional[np.ndarray] = None
+        self._lf_grids: Optional[list] = None
+
+    @property
+    def _nu(self) -> float:
+        return getattr(self, "df", 8.0)
+
+    def _base_ppf(self, U: np.ndarray) -> np.ndarray:
+        if self._family == "normal":
+            return norm.ppf(U)
+        return student_t.ppf(U, df=self._nu)
+
+    def _estimate_R(self, Y: np.ndarray, k: int) -> np.ndarray:
+        raise NotImplementedError
+
+    def fit(self, Z: np.ndarray):
+        Z = np.asarray(Z, dtype=np.float64)
+        if Z.ndim != 2:
+            raise ValueError("Z must be a 2-D array of shape (n, k).")
+        n, k = Z.shape
+        if n < 5:
+            raise ValueError("Too few samples to fit the copula (n < 5).")
+        self.k_ = k
+
+        self.clip_ = _TailClipper(self.tail_clip_sigma).fit(Z)
+        Z_clipped  = self.clip_.transform(Z)
+        self.marg_ = ECDFMarginals.fit(Z_clipped, self.eps_marg)
+        U = self.marg_.cdf(Z_clipped)
+
+        # Stage 1: R from the base scores.
+        Y_base = self._base_ppf(U)
+        R = self._estimate_R(Y_base, k)
+        self.R_        = R
+        self.L_        = _safe_cholesky(R)
+        self.logdet_R_ = _logdet_from_chol(self.L_)
+
+        # Stage 2: (R, α) by maximum pseudo-likelihood in δ, with R profiled
+        # by moments (_estimate_skew_mle); the moments estimate of α
+        # (with R from stage 1) is used as a starting point.
+        alpha_mm = _estimate_alpha_marginal(Y_base)
+        if self.estimate_alpha == "mle" and n >= 30:
+            Ra = self.R_ @ alpha_mm
+            delta_mm = Ra / np.sqrt(1.0 + float(alpha_mm @ Ra))
+            (self.R_, self.L_, self.logdet_R_,
+             self.alpha_) = _estimate_skew_mle(U, delta_mm, family=self._family,
+                                               nu=self._nu, eps_corr=self.eps_corr)
+        else:
+            self.alpha_ = alpha_mm
+        R = self.R_
+
+        # Marginal quantile functions for scoring, one per dimension.
+        self.alpha_star_ = _alpha_star(self.R_, self.alpha_)
+        self._x_grid   = _base_x_grid(self._family, self._nu)
+        self._lf_grids = [_skew_logit_cdf_grid(float(a), self._family, self._nu,
+                                               self._x_grid)
+                          for a in self.alpha_star_]
+
+        eig = np.linalg.eigvalsh(R)
+        self.cond_ = float(eig.max() / max(eig.min(), 1e-12))
+        return self
+
+    def _marginal_quantiles(self, U: np.ndarray) -> np.ndarray:
+        Y = np.empty_like(U, dtype=np.float64)
+        for j in range(U.shape[1]):
+            Y[:, j] = _skew_quantile(U[:, j], float(self.alpha_star_[j]),
+                                     self._family, self._nu,
+                                     self._x_grid, self._lf_grids[j])
+        return Y
+
+    def log_density_u(self, U: np.ndarray) -> np.ndarray:
+        """log c(u) for pseudo-observations U ∈ (0, 1)^k (no clipping/ECDF)."""
+        if self.alpha_ is None:
+            raise RuntimeError("Copula has not been fitted yet.")
+        U = np.asarray(U, dtype=np.float64)
+        Y = self._marginal_quantiles(U)
+        if self._family == "normal":
+            log_joint = _msn_logpdf(Y, self.L_, self.logdet_R_, self.alpha_)
+        else:
+            log_joint = _mst_logpdf(Y, self.L_, self.logdet_R_, self.alpha_, self._nu)
+        return log_joint - _skew_log_marginal(Y, self.alpha_star_, self._family, self._nu)
+
+    def logpdf(self, Z: np.ndarray) -> np.ndarray:
+        """Evaluate log c(u) at residuals Z (frozen clipping → ECDF → copula)."""
+        Z = np.asarray(Z, dtype=np.float64)
+        if self.marg_ is None:
+            raise RuntimeError("Copula has not been fitted yet.")
+        Z_clipped = self.clip_.transform(Z)   # bounds frozen at fit()
+        U = self.marg_.cdf(Z_clipped)
+        return self.log_density_u(U).astype(np.float32)
+
+
+# ══════════════════════════════════════════════════════════════
 #  Skew-normal copula
 # ══════════════════════════════════════════════════════════════
 
-class SkewNormalCopulaSklar(SklarCopulaBase):
+class SkewNormalCopulaSklar(_SkewCopulaBase):
     """
-    Skew-normal copula  via Sklar's theorem.
+    Skew-normal copula (Azzalini & Dalla Valle, 1996; Azzalini & Capitanio, 1999).
 
-    Copula density:
-        c(u) = f_{SN,k}(y; R, α) / ∏_j f_{SN,1}(y_j; α_j)
+        c(u) = f_{SN,k}(y; R, α) / ∏_j f_{SN,1}(y_j; α*_j)
 
     where:
-        f_{SN,k}(y; R, α) = 2 φ_k(y; 0, R) Φ(α^T y)
-        f_{SN,1}(x; α)    = 2 φ(x) Φ(αx)
-        y_j               = Φ⁻¹(u_j)
+        f_{SN,k}(y; R, α) = 2 φ_k(y; 0, R) Φ(αᵀ y)
+        f_{SN,1}(x; a)    = 2 φ(x) Φ(a x)
+        α*_j              = δ_j / √(1 − δ_j²),  δ = R α / √(1 + αᵀ R α)
+        y_j               = F_{SN}⁻¹(u_j; α*_j)
 
-    In log form:
-        log c(u) = -1/2 [log|R| + y^T (R⁻¹ - I) y]
-                + log Φ(α^T y) − Σ_j log Φ(α_j y_j)
-
-    The first two terms are identical to the Gaussian copula kernel;
-    the last two capture tail asymmetry.
-
-    Estimation proceeds in two stages: (1) R via Pearson correlation on
-    Φ⁻¹(U); (2) α via method of moments followed by conditional MLE
-    with R fixed.
+    With α = 0 it reduces to the Gaussian copula. Estimation of (R, α):
+    see _SkewCopulaBase.
 
     Parameters
     ----------
@@ -879,110 +1277,40 @@ class SkewNormalCopulaSklar(SklarCopulaBase):
         penalised conditional MLE (recommended).
     """
 
+    _family = "normal"
+
     def __init__(self, eps_marg: float = _EPS_MARG,
                  eps_corr: float = _EPS_CORR,
                  tail_clip_sigma: float = 6.0,
                  estimate_alpha: str = "mle"):
-        self.eps_marg        = float(eps_marg)
-        self.eps_corr        = float(eps_corr)
-        self.tail_clip_sigma = float(tail_clip_sigma)
-        self.estimate_alpha  = str(estimate_alpha).lower()
-        # Estado pós-fit
-        self.marg_: Optional[ECDFMarginals] = None
-        self.k_:    Optional[int]   = None
-        self.R_:    Optional[np.ndarray] = None
-        self.L_:    Optional[np.ndarray] = None
-        self.logdet_R_: Optional[float]  = None
-        self.alpha_: Optional[np.ndarray] = None
-        self.cond_: Optional[float]      = None
+        self._init_common(eps_marg, eps_corr, tail_clip_sigma, estimate_alpha)
 
-    def fit(self, Z: np.ndarray) -> "SkewNormalCopulaSklar":
-        Z = np.asarray(Z, dtype=np.float64)
-        if Z.ndim != 2:
-            raise ValueError("Z must be a 2-D array of shape (n, k).")
-        n, k = Z.shape
-        if n < 5:
-            raise ValueError("Too few samples to fit the copula (n < 5).")
-        self.k_ = k
-
-        Z_clipped  = _tail_clip(Z, self.tail_clip_sigma)
-        self.marg_ = ECDFMarginals.fit(Z_clipped, self.eps_marg)
-        U = self.marg_.cdf(Z_clipped)
-
-        # Stage 1: estimate R via Pearson on Φ⁻¹(U).
-        Y_gauss = norm.ppf(U)
-        S = np.cov(Y_gauss, rowvar=False, bias=False)
+    def _estimate_R(self, Y: np.ndarray, k: int) -> np.ndarray:
+        S = np.cov(Y, rowvar=False, bias=False)
         R = _cov_to_corr(S)
-        R = _cov_to_corr((1.0 - self.eps_corr) * R + self.eps_corr * np.eye(k))
-
-        self.R_        = R
-        self.L_        = _safe_cholesky(R)
-        self.logdet_R_ = _logdet_from_chol(self.L_)
-
-        # Stage 2: estimate α.
-        alpha_mm = _estimate_alpha_marginal(Y_gauss)
-
-        if self.estimate_alpha == "mle" and n >= 30:
-            self.alpha_ = _estimate_alpha_mle(
-                Y_gauss, self.L_, self.logdet_R_, alpha_mm, family="normal")
-        else:
-            self.alpha_ = alpha_mm
-
-        eig = np.linalg.eigvalsh(R)
-        self.cond_ = float(eig.max() / max(eig.min(), 1e-12))
-        return self
-
-    def logpdf(self, Z: np.ndarray) -> np.ndarray:
-        """
-        Evaluate the skew-normal copula log-density.
-
-            log c(u) = [Gaussian kernel] + log Φ(α^T y) − Σ_j log Φ(α_j y_j)
-        """
-        Z = np.asarray(Z, dtype=np.float64)
-        if self.marg_ is None:
-            raise RuntimeError("Copula has not been fitted yet.")
-
-        Z_clipped = _tail_clip(Z, self.tail_clip_sigma)
-        U = self.marg_.cdf(Z_clipped)
-        Y = norm.ppf(U)    
-
-        #Gaussian kernel: y^T (R⁻¹ - I) y
-        V    = _solve_via_chol(self.L_, Y)
-        quad = np.sum(Y * V, axis=1) - np.sum(Y * Y, axis=1)
-        gauss_kernel = -0.5 * (self.logdet_R_ + quad)
-
-        aty = Y @ self.alpha_                          # shape (n,)
-        log_Phi_joint = norm.logcdf(aty)
-        log_Phi_marg  = np.sum(
-            norm.logcdf(Y * self.alpha_[np.newaxis, :]), axis=1)
-
-        return (gauss_kernel + log_Phi_joint - log_Phi_marg).astype(np.float32)
+        return _cov_to_corr((1.0 - self.eps_corr) * R + self.eps_corr * np.eye(k))
 
 
 # ══════════════════════════════════════════════════════════════
 #  Skew-t copula
 # ══════════════════════════════════════════════════════════════
 
-class SkewTCopulaSklar(SklarCopulaBase):
+class SkewTCopulaSklar(_SkewCopulaBase):
     """
-    Skew-t copula.
+    Skew-t copula built from the Azzalini & Capitanio (2003) skew-t.
 
-    Copula density:
-        c(u) = f_{ST,k}(y; R, α, ν) / ∏_j f_{ST,1}(y_j; α_j, ν)
+        c(u) = f_{ST,k}(y; R, α, ν) / ∏_j f_{ST,1}(y_j; α*_j, ν)
 
     where:
-        f_{ST,k} = 2 t_k(y; 0, R, ν) T_{ν+k}(α^T y √((ν+k)/(ν+Q)))
-        f_{ST,1} = 2 t_ν(x) T_{ν+1}(α_j x √((ν+1)/(ν+x²)))
-        Q        = y^T R⁻¹ y,   y_j = t_ν⁻¹(u_j)
+        f_{ST,k} = 2 t_k(y; 0, R, ν) T_{ν+k}(αᵀ y √((ν+k)/(ν+Q))),  Q = yᵀ R⁻¹ y
+        f_{ST,1} = 2 t_ν(x) T_{ν+1}(a x √((ν+1)/(ν+x²)))
+        α*_j     = δ_j / √(1 − δ_j²),  δ = R α / √(1 + αᵀ R α)
+        y_j      = F_{ST}⁻¹(u_j; α*_j, ν)
 
-    In log form:
-        log c(u) = [log t_k(y; R, ν) − Σ_j log t_ν(y_j)]
-                + log T_{ν+k}(α^T y √((ν+k)/(ν+Q)))
-                − Σ_j log T_{ν+1}(α_j y_j √((ν+1)/(ν+y_j²)))
-
-    The bracketed term is the symmetric t copula kernel; the remaining
-    terms capture tail asymmetry. R is estimated via Kendall τ (consistent
-    for elliptical copulas under heavy tails).
+    With α = 0 it reduces to the Student-t copula. This is the
+    Azzalini–Capitanio skew-t copula, not the generalised-hyperbolic
+    skew-t copula of Demarta & McNeil (2005). Estimation of (R, α):
+    see _SkewCopulaBase.
 
     Parameters
     ----------
@@ -999,6 +1327,8 @@ class SkewTCopulaSklar(SklarCopulaBase):
         penalised conditional MLE (recommended).
     """
 
+    _family = "t"
+
     def __init__(self, df: float = 8.0,
                  eps_marg: float = _EPS_MARG,
                  eps_corr: float = _EPS_CORR,
@@ -1007,98 +1337,12 @@ class SkewTCopulaSklar(SklarCopulaBase):
         self.df = float(df)
         if self.df <= 2:
             raise ValueError("df must be > 2.")
-        self.eps_marg        = float(eps_marg)
-        self.eps_corr        = float(eps_corr)
-        self.tail_clip_sigma = float(tail_clip_sigma)
-        self.estimate_alpha  = str(estimate_alpha).lower()
-        self.marg_: Optional[ECDFMarginals] = None
-        self.k_:    Optional[int]   = None
-        self.R_:    Optional[np.ndarray] = None
-        self.L_:    Optional[np.ndarray] = None
-        self.logdet_R_: Optional[float]  = None
-        self.alpha_: Optional[np.ndarray] = None
-        self.cond_: Optional[float]      = None
+        self._init_common(eps_marg, eps_corr, tail_clip_sigma, estimate_alpha)
 
-    def fit(self, Z: np.ndarray) -> "SkewTCopulaSklar":
-        Z = np.asarray(Z, dtype=np.float64)
-        if Z.ndim != 2:
-            raise ValueError("Z must be a 2-D array of shape (n, k).")
-        n, k = Z.shape
-        if n < 5:
-            raise ValueError("Too few samples to fit the copula (n < 5).")
-        self.k_ = k
-        nu = self.df
-
-        Z_clipped  = _tail_clip(Z, self.tail_clip_sigma)
-        self.marg_ = ECDFMarginals.fit(Z_clipped, self.eps_marg)
-        U = self.marg_.cdf(Z_clipped)
-        Y = student_t.ppf(U, df=nu)
-
-        # Stage 1: estimate R via Kendall τ.
+    def _estimate_R(self, Y: np.ndarray, k: int) -> np.ndarray:
         tau_mat = _kendall_tau_matrix(Y)
         R       = _kendall_to_pearson(tau_mat)
-        R       = _cov_to_corr(R + self.eps_corr * np.eye(k))
-
-        self.R_        = R
-        self.L_        = _safe_cholesky(R)
-        self.logdet_R_ = _logdet_from_chol(self.L_)
-
-        ## Stage 2: estimate α.
-        alpha_mm = _estimate_alpha_marginal(Y)
-
-        if self.estimate_alpha == "mle" and n >= 30:
-            self.alpha_ = _estimate_alpha_mle(
-                Y, self.L_, self.logdet_R_, alpha_mm, family="t", nu=nu)
-        else:
-            self.alpha_ = alpha_mm
-
-        eig = np.linalg.eigvalsh(R)
-        self.cond_ = float(eig.max() / max(eig.min(), 1e-12))
-        return self
-
-    def logpdf(self, Z: np.ndarray) -> np.ndarray:
-        """
-        Evaluate the skew-t copula log-density.
-
-            log c(u) = [t kernel] + [joint skew correction] − [marginal skew correction]
-        """
-        Z = np.asarray(Z, dtype=np.float64)
-        if self.marg_ is None:
-            raise RuntimeError("Copula has not been fitted yet.")
-        nu = self.df
-        k  = self.k_
-
-        Z_clipped = _tail_clip(Z, self.tail_clip_sigma)
-        U = self.marg_.cdf(Z_clipped)
-        Y = student_t.ppf(U, df=nu)
-
-        # Symmetric t kernel
-        V = _solve_via_chol(self.L_, Y)
-        Q = np.sum(Y * V, axis=1)
-
-        log_fk = (gammaln((nu + k) / 2.0)
-                  - gammaln(nu / 2.0)
-                  - 0.5 * self.logdet_R_
-                  - (k / 2.0) * np.log(nu * np.pi)
-                  - ((nu + k) / 2.0) * np.log1p(Q / nu))
-
-        c1 = (gammaln((nu + 1.0) / 2.0)
-              - gammaln(nu / 2.0)
-              - 0.5 * np.log(nu * np.pi))
-        log_fi = c1 - ((nu + 1.0) / 2.0) * np.log1p((Y * Y) / nu)
-        t_kernel = log_fk - np.sum(log_fi, axis=1)
-
-        # Joint skew correction
-        aty = Y @ self.alpha_
-        arg_joint  = aty * np.sqrt((nu + k) / (nu + Q))
-        log_T_joint = student_t.logcdf(arg_joint, df=nu + k)
-
-        # Marginal skew corrections: arg_j = α_j y_j √((ν+1)/(ν+y_j²))
-        arg_marg = (self.alpha_[np.newaxis, :] * Y *
-                    np.sqrt((nu + 1.0) / (nu + Y * Y)))
-        log_T_marg = np.sum(student_t.logcdf(arg_marg, df=nu + 1.0), axis=1)
-
-        return (t_kernel + log_T_joint - log_T_marg).astype(np.float32)
+        return _cov_to_corr((1.0 - self.eps_corr) * R + self.eps_corr * np.eye(k))
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1297,8 +1541,7 @@ class TabularVAEDetector:
         self.batch_norm   = bool(batch_norm)
         self.dropout      = float(dropout)
         self.verbose      = int(verbose)
-        self.random_state = int(random_state)
-        self._set_seed(self.random_state)
+        self.random_state = int(random_state)   # seeding happens in fit()
 
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1323,7 +1566,9 @@ class TabularVAEDetector:
         if self.score_mode not in ("recon", "copula", "hybrid"):
             raise ValueError("score_mode must be 'recon', 'copula', or 'hybrid'.")
         self.score_alpha      = float(score_alpha)
-        self.score_gate_q     = float(score_gate_q)
+        # score_gate_q = None switches the gate off (g = 1 for every point):
+        # s = (r_z + ω c_z) / (1 + ω)
+        self.score_gate_q     = None if score_gate_q is None else float(score_gate_q)
         self.score_gate_steep = float(score_gate_steep)
         self.score_use_robust = bool(score_use_robust)
 
@@ -1412,7 +1657,8 @@ class TabularVAEDetector:
         fn = self._robust_loc_scale if self.score_use_robust else self._standard_loc_scale
         self._recon_loc_, self._recon_scale_ = fn(recon_raw)
         rz = (recon_raw - self._recon_loc_) / (self._recon_scale_ + _EPS_SCALE)
-        self._gate_thr_ = float(np.quantile(rz, self.score_gate_q))
+        self._gate_thr_ = (None if self.score_gate_q is None
+                           else float(np.quantile(rz, self.score_gate_q)))
         if parts["copula"] is not None:
             self._cop_loc_, self._cop_scale_ = fn(parts["copula"].astype(np.float64))
         else:
@@ -1421,15 +1667,22 @@ class TabularVAEDetector:
     # ── fit ────────────────────────────────────────────────────
 
     def fit(self, X) -> "TabularVAEDetector":
+        # Seed here, not in __init__: weight initialisation, dropout and the
+        # reparameterisation noise then depend only on random_state, whatever
+        # consumed the global RNG between construction and fit().
+        self._set_seed(self.random_state)
+
         X_np = self._preprocess_fit_transform(self._to_dataframe(X))
         self.feature_size_ = X_np.shape[1]
         self._build_model()
 
         optimizer = torch.optim.Adam(
             self.model_.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+        # Dedicated generator: mini-batch order depends only on random_state.
+        loader_gen = torch.Generator().manual_seed(self.random_state)
         dl = DataLoader(
             TensorDatasetX(torch.tensor(X_np, dtype=torch.float32)),
-            batch_size=self.batch_size, shuffle=True,
+            batch_size=self.batch_size, shuffle=True, generator=loader_gen,
             pin_memory=(self.device.type == "cuda"))
 
         self.history_ = {"loss": [], "recon": [], "kl": []}
@@ -1505,7 +1758,8 @@ class TabularVAEDetector:
         fn = self._robust_loc_scale if self.score_use_robust else self._standard_loc_scale
         self._recon_loc_, self._recon_scale_ = fn(recon_raw)
         rz = (recon_raw - self._recon_loc_) / (self._recon_scale_ + _EPS_SCALE)
-        self._gate_thr_ = float(np.quantile(rz, self.score_gate_q))
+        self._gate_thr_ = (None if self.score_gate_q is None
+                           else float(np.quantile(rz, self.score_gate_q)))
 
         if self.copula_ is not None and Z_list:
             # Copula NLL on the same residuals used during fit.
@@ -1543,6 +1797,7 @@ class TabularVAEDetector:
             New copula instance. Pass None for reconstruction-only scoring.
         new_score_mode : {'recon', 'copula', 'hybrid'}
         new_score_alpha, new_score_gate_q, new_score_gate_steep : float or None
+            (None keeps the current value; new_score_gate_q = "off" removes the gate)
             Updated score hyperparameters. If None, current values are kept.
 
         Returns
@@ -1562,7 +1817,9 @@ class TabularVAEDetector:
             self.score_mode = str(new_score_mode).lower()
         if new_score_alpha is not None:
             self.score_alpha = float(new_score_alpha)
-        if new_score_gate_q is not None:
+        if isinstance(new_score_gate_q, str) and new_score_gate_q == "off":
+            self.score_gate_q = None          # gate switched off
+        elif new_score_gate_q is not None:
             self.score_gate_q = float(new_score_gate_q)
         if new_score_gate_steep is not None:
             self.score_gate_steep = float(new_score_gate_steep)
@@ -1606,7 +1863,8 @@ class TabularVAEDetector:
         fn = self._robust_loc_scale if self.score_use_robust else self._standard_loc_scale
         self._recon_loc_, self._recon_scale_ = fn(recon_raw)
         rz = (recon_raw - self._recon_loc_) / (self._recon_scale_ + _EPS_SCALE)
-        self._gate_thr_ = float(np.quantile(rz, self.score_gate_q))
+        self._gate_thr_ = (None if self.score_gate_q is None
+                           else float(np.quantile(rz, self.score_gate_q)))
 
         if self.copula_ is not None and Z_list:
             Z_all = torch.cat(Z_list, dim=0).numpy()
@@ -1661,6 +1919,8 @@ class TabularVAEDetector:
         return ((raw.astype(np.float64) - loc) / (scale + _EPS_SCALE)).astype(np.float32)
 
     def _gate(self, rz):
+        if self.score_gate_q is None:
+            return np.ones(np.shape(rz), dtype=np.float32)
         return expit(
             self.score_gate_steep * (rz.astype(np.float64) - self._gate_thr_)
         ).astype(np.float32)
