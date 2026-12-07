@@ -27,6 +27,7 @@ data/*.h5
 data/*.hdf5
 data/*.pkl
 data/*.pickle
+data/adbench/
 
 # Optuna study databases
 *.db
@@ -48,3 +49,9 @@ Thumbs.db
 
 # scikit-learn / OpenML cache (auto-downloaded, not versioned)
 scikit_learn_data/
+
+# LaTeX build files of the supplementary material
+*.aux
+*.log
+*.out
+*.toc

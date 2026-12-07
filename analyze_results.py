@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import spearmanr
+from scipy.stats import spearmanr, mannwhitneyu
 
 HYBRIDS = ["hybrid_gauss", "hybrid_t", "hybrid_skew_normal", "hybrid_skew_t"]
 FAMILY = {"hybrid_gauss": "Gaussian", "hybrid_t": "Student-t",
@@ -215,6 +215,57 @@ def rho_tables(runs, tests, alpha):
             "sig: rho>=0 & loss": int(np.sum(~neg & sig & (y <= 0))),
         })
     return by_cfg, pd.DataFrame(diag)
+
+
+RHO_THRESHOLDS = (-0.6, -0.4, -0.2, 0.0, 0.2, 0.4)
+
+
+def rho_thresholds(by_cfg, thresholds=RHO_THRESHOLDS):
+    """
+    Threshold analysis of ρ_P (Reviewer 2, CW1).
+
+    Decision rule: keep the copula when ρ_P < t. For each ρ_P set and each t,
+    count how many significant gains, significant losses and other
+    configurations the rule keeps. Threshold-free summary: AUC of −ρ_P for
+    separating significant gains from all other configurations, and from
+    significant losses only (Mann–Whitney, two-sided). Computed over all
+    families and over the heavy-tailed families alone, since the sign of ρ_P
+    is largely set by the family.
+    """
+    sets = [c for c in ("rho_train", "rho_val", "rho_hold") if c in by_cfg.columns]
+    scopes = {"all families": by_cfg,
+              "Student-t and skew-t": by_cfg[by_cfg["family"].isin(["Student-t", "skew-t"])]}
+    sweep, auc_rows = [], []
+    for scope, d in scopes.items():
+        res = d["result"].to_numpy()
+        gain, loss = res == "gain", res == "loss"
+        for c in sets:
+            x = d[c].to_numpy(float)
+            ok = np.isfinite(x)
+            for t in thresholds:
+                keep = ok & (x < t)
+                n_g, n_l = int(gain.sum()), int(loss.sum())
+                kg, kl = int((keep & gain).sum()), int((keep & loss).sum())
+                ko = int((keep & ~gain & ~loss).sum())
+                tpr = kg / n_g if n_g else np.nan
+                tnr = 1 - kl / n_l if n_l else np.nan
+                sweep.append({"scope": scope, "rho_set": RHO_SETS[c], "t": t,
+                              "kept": int(keep.sum()), "of": int(ok.sum()),
+                              "gains kept": kg, "gains": n_g,
+                              "losses kept": kl, "losses": n_l,
+                              "other kept": ko, "other": int(ok.sum()) - n_g - n_l,
+                              "balanced acc. (gain vs loss)": round(0.5 * (tpr + tnr), 3)})
+            for label, neg in (("gain vs rest", ~gain), ("gain vs loss", loss)):
+                a, b = -x[ok & gain], -x[ok & neg]
+                if len(a) and len(b):
+                    u, p = mannwhitneyu(a, b, alternative="two-sided")
+                    auc = u / (len(a) * len(b))
+                else:
+                    auc, p = np.nan, np.nan
+                auc_rows.append({"scope": scope, "rho_set": RHO_SETS[c], "contrast": label,
+                                 "n_gain": int(len(a)), "n_other": int(len(b)),
+                                 "AUC of -rho_P": round(float(auc), 3), "p (Mann-Whitney)": round(float(p), 4)})
+    return pd.DataFrame(sweep), pd.DataFrame(auc_rows)
 
 
 def rho_within(runs):
@@ -456,18 +507,28 @@ def main():
         tex=True, caption="Average precision")
     add("Recall@1% (mean ± sd over splits)", metric_table(runs, tests, "recall@1%", args.alpha),
         "table_recall1", tex=True, caption="Recall@1%")
+    for met, stem in (("auc", "table_auc"), ("recall@5%", "table_recall5"),
+                      ("recall@10%", "table_recall10")):
+        if met in runs.columns:
+            add(f"{met} (mean ± sd over splits; secondary, no tests)",
+                metric_table(runs, tests, met, args.alpha), stem, tex=True, caption=met)
     add("Split-level tests — hybrids vs VAE", tests_table(tests, "hybrid", args.alpha), "tests_hybrids")
     add("Split-level tests — baselines vs VAE", tests_table(tests, "baseline", args.alpha), "tests_baselines")
     add("Significant AP gains / losses per copula family", family_counts(tests, args.alpha), "family_counts")
     by_cfg, diag = rho_tables(runs, tests, args.alpha)
     add("ρ_P per dataset × family (bootstrap 95 % CI over splits)", by_cfg, "rho_by_config")
     add("ρ_P as a diagnostic: sign tables and Spearman correlations", diag, "rho_diagnostic")
+    thr, thr_auc = rho_thresholds(by_cfg)
+    add("ρ_P thresholds: configurations kept by the rule ρ_P < t", thr, "rho_thresholds")
+    add("ρ_P as a classifier of significant gains (AUC of −ρ_P, threshold-free)", thr_auc, "rho_threshold_auc")
     add("Copula weight ω selected on the tuning set (ω ≤ 0.05: copula switched off)",
-        omega_table(runs, tests, args.alpha), "omega")
+        omega_table(runs, tests, args.alpha), "omega", tex=True,
+        caption="Copula weight selected on the tuning set")
     per_cfg, within = rho_within(runs)
     add("ρ_P vs ΔAP within each dataset × family (Spearman across splits)", per_cfg, "rho_within_configs")
     add("ρ_P within configurations: summary per family", within, "rho_within")
-    add("Ablation: ΔAP of each variant relative to the full hybrid score", ablation_table(abl), "ablation")
+    add("Ablation: ΔAP of each variant relative to the full hybrid score", ablation_table(abl), "ablation", tex=True,
+        caption="Ablation: change in AP of each variant relative to the full score")
     rtab, rtests = residual_tables(root, runs, abl, tests, args.alpha)
     add("Residual dependence diagnostics (run residual_diagnostics.py first)", rtab, "residual_diag")
     add("Do the diagnostics track ΔAP? (Spearman across datasets, per family)", rtests,

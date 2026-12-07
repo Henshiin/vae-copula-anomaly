@@ -1,171 +1,148 @@
+# vae-copula-anomaly
 
 Code for the paper:
 
-> **Incorporating Parametric Copulas into the Anomaly Score of Variational Autoencoders: Residual Dependence Modelling in Tabular Data**
+> **Parametric Copulas on Reconstruction Residuals for Semi-Supervised Anomaly Detection with Variational Autoencoders**
 > Gabriel Dantas Morais and Paulo Henrique Ferreira da Silva
+
+| Tag | Content |
+|---|---|
+| `v2-revision` | Code of the revised manuscript. Reproduces every table of the paper and of the supplementary material. |
+| `v1-submitted` | Repository as it was when the original manuscript was submitted (kept for reference; see the response to the reviewers). |
+
 ---
 
 ## Method
 
-We propose a semi-supervised anomaly detector for tabular data that augments a Variational Autoencoder (VAE) with a parametric copula fitted on reconstruction residuals. During training, the VAE learns a latent representation of normal behaviour from unlabelled inliers. At inference, residuals between input and deterministic reconstruction (`x - f_θ(μ_z)`) are transformed into a copula negative log-likelihood score that captures multivariate dependence structure missed by the scalar MSE.
-
-Four copula families are supported: Gaussian, Student-t, skew-normal (Azzalini & Dalla Valle, 1996), and skew-t (Azzalini & Capitanio, 2003). Correlation matrices are estimated via Kendall's τ converted to Pearson ρ through the relation ρ = sin(πτ/2), which is the consistent estimator for elliptical copulas under heavy tails. All Cholesky decompositions replace direct matrix inversion for numerical stability.
-
-The hybrid anomaly score combines the normalised reconstruction error *r_z* and the normalised copula NLL *c_z* through an adaptive sigmoid gate:
+A VAE is trained on normal data only. A parametric copula is fitted to the reconstruction residuals `e = x − f_θ(μ_z)` of the training inliers, and each instance is scored by
 
 ```
-score = (r_z + gate(r_z) · α · c_z) / (1 + gate(r_z) · α)
-gate(r_z) = σ(κ · (r_z − q_p(r_z)))
+s(x) = (r_z + ω · c_z) / (1 + ω),    ω ∈ [0, 2]
 ```
 
-The gate is near zero in the low-error region (protecting inlier rankings from spurious copula promotions) and near one in the high-error region (allowing the copula to act as a second evidence source and demote false positives). Hyperparameters are tuned with a two-stage Optuna search: VAE architecture first, then copula and gate parameters with VAE weights frozen.
+where `r_z` is the squared reconstruction error and `c_z` the copula negative log-density, both normalised by median and MAD on the training inliers. The weight ω is selected on a labelled tuning set; ω = 0 recovers the VAE.
+
+- Copula families: Gaussian, Student-t, skew-normal (Azzalini and Dalla Valle, 1996) and skew-t (Azzalini and Capitanio, 2003), the skew families parameterised by δ with R obtained by moments.
+- Marginals: bounded Hazen ECDF on the training residuals, clipped at 6 · 1.4826 · MAD.
+- Correlation: shrinkage R_λ = (1 − λ) R̂ + λ I; Kendall's τ for the Student-t copulas.
+- No PCA when d ≤ 64; above that, the copula is fitted on p ≤ 32 principal components.
 
 ---
 
 ## Repository structure
 
 ```
-vae-copula-anomaly/
-├── detector.py       # Core: VAE, copula classes, TabularVAEDetector
-├── runner.py         # Benchmark pipeline: loaders, Optuna, evaluation, plots
-├── data/             # Put dataset CSV files here (not versioned)
-├── results/          # Output directory created by the runner (not versioned)
-├── requirements.txt
-└── README.md
+detector.py               VAE, copula classes, TabularVAEDetector
+runner.py                 loaders, two-stage Optuna search, multi-split protocol, baselines, ablation, tests
+synthetic.py              the four controlled synthetic scenarios
+analyze_results.py        aggregates results/: tables of the paper, ρ_P analyses, threshold analysis
+residual_diagnostics.py   residual-dependence indicators (Kendall τ, excess tail dependence)
+build_supplementary.py    builds the supplementary material (LaTeX) from results/_analysis
+check_leak_cardio.py      shows the label leakage in OpenML Cardiotocography (data_id 1466/1560)
+tests/                    numerical validation of the copulas (Appendix B.5) and detector checks
 ```
-
-`detector.py` contains all modelling classes and can be imported independently. `runner.py` is the executable pipeline; edit the `__main__` block at the bottom to select datasets and trial counts.
 
 ---
 
 ## Requirements
 
-Python 3.10 or 3.11 recommended.
+Python 3.10 or 3.11.
 
 ```bash
 pip install -r requirements.txt
+pip install deepod==0.4.1 --no-deps      # DeepSVDD and DIF baselines
 ```
 
-For CUDA support, install the matching PyTorch wheel before running pip:
-
-```bash
-# Example for CUDA 12.1
-pip install torch --index-url https://download.pytorch.org/whl/cu121
-pip install -r requirements.txt
-```
+For CUDA, install the matching PyTorch wheel first (e.g. `pip install torch --index-url https://download.pytorch.org/whl/cu121`). With `uv`, prefix the commands below with `uv run`.
 
 ---
 
 ## Datasets
 
-The paper evaluates on six tabular datasets. None are included in this repository.
+None are included. All except UNSW-NB15 are downloaded on first use.
 
-### UNSW-NB15 Backdoor (CSV)
+| Name in `runner.py` | Source | Notes |
+|---|---|---|
+| `unsw_backdoor` | DevNet preprocessed file (Pang et al., 2019), <https://github.com/GuansongPang/deviation-network> | Place it at `data/UNSW_NB15_traintest_backdoor.csv`. SHA-256 `dc49c0880fab0619cf486235ab572ae81baf9f3a4fdd7f7b08e489749b2cee7d`. 93,000 normal records and 2,329 backdoor attacks, 196 features. |
+| `kddcup99` | `sklearn.datasets.fetch_kddcup99`, subset SA | 10% random subsample (fixed seed). |
+| `annthyroid` | OpenML 40497 | Class 3 = normal. |
+| `arrhythmia` | OpenML 5 | Class 1 = normal; anomalies subsampled to 14.6% (seed 42): 245 + 42 = 287 instances. |
+| `satellite` | OpenML 40900 | |
+| `cardiotocography` | ADBench `7_Cardiotocography.npz` | The OpenML versions leak the label (see `check_leak_cardio.py`). |
+| `musk` | ADBench `25_musk.npz` | |
+| `internetads` | ADBench `17_InternetAds.npz` | |
+| `synth_shift`, `synth_manifold`, `synth_corr`, `synth_tail` | `synthetic.py` | Generated with fixed seeds. |
 
-Download the processed version from Kaggle:
-https://www.kaggle.com/datasets/dbzadnen/unsw-nb15-processed
-
-Place the file at `data/UNSW_NB15_traintest_backdoor.csv`. The path is already set correctly in `runner.py`.
-
-### KDDCup99 SA
-
-Downloaded automatically via `sklearn.datasets.fetch_kddcup99`. No manual step required.
-
-### ADBench tabular datasets (OpenML)
-
-Downloaded automatically via `sklearn.datasets.fetch_openml` on first run.
-
-| Dataset | OpenML ID |
-|---|---|
-| Annthyroid | 40497 |
-| Arrhythmia | 5 |
-| Statlog Satellite | 40900 |
-| Cardiotocography | ADBench 7_Cardiotocography |
+ADBench files are downloaded from a pinned commit of the ADBench repository and checked against their SHA-256 before use.
 
 ---
 
-## Reproducing the paper results
+## Reproducing the paper
 
-**Step 1.** Download the UNSW-NB15 file and place it in `data/`.
-
-**Step 2.** Edit the `__main__` block at the bottom of `runner.py` to select the dataset:
-
-```python
-if __name__ == "__main__":
-    X_tr, X_te, y_te = load_backdoor()        # or load_thyroid(), load_arrhythmia(), etc.
-    run_dataset("unsw_backdoor", X_tr, X_te, y_te,
-                n_trials_vae=30, n_trials_copula=20)
-```
-
-**Step 3.** Run:
+**1. Run the protocol** (tuning set of 15% with seed 2024, ten stratified splits, two refit seeds; 30 VAE trials and 20 copula trials per family):
 
 ```bash
-python runner.py
+python runner.py unsw_backdoor kddcup99 annthyroid arrhythmia satellite \
+    cardiotocography musk internetads \
+    synth_shift synth_manifold synth_corr synth_tail \
+    --n-splits 10 --refit-seeds 2
 ```
 
-Each run saves under `results/<dataset_name>/`:
+Each dataset is written to `results/<dataset>/` (`meta.json`, per-split metrics, tests, ablation). Runtimes are reported in Appendix E of the paper (on an NVIDIA RTX 4060, from about 30 minutes for the small datasets to several hours for UNSW-NB15 and KDDCup99).
 
-```
-metrics_summary.csv
-tests_primary.csv
-tests_secondary.csv
-roc_pr_curves.png / _en.png
-vae_training_elbo.png / _en.png
-copula_diagnostics.png / _en.png
-scatter_rz_cz.png / _en.png
-baselines_comparison.png / _en.png
+**2. Residual-dependence indicators** (Table 6):
+
+```bash
+python residual_diagnostics.py
 ```
 
-Expected wall time: 30–60 minutes per dataset on a single GPU.
+**3. Tables of the paper and analyses of ρ_P:**
+
+```bash
+python analyze_results.py --results results
+```
+
+Writes `results/_analysis/` with `report.md`, one CSV per table and LaTeX tables.
+
+**4. Supplementary material:**
+
+```bash
+python build_supplementary.py --results results --out supplementary.tex
+pdflatex supplementary.tex
+```
+
+**5. Numerical validation of the copulas** (Appendix B.5: densities integrate to 1, uniform marginals, skew copulas reduce to the symmetric ones at α = 0, recovery of α):
+
+```bash
+python tests/test_copulas.py .
+python tests/test_detector.py .
+```
+
+Useful options of `runner.py`: `--list` (datasets and baselines), `--quick` (smoke test), `--no-ablation`, `--no-plots`, `--pca always` and `--gate tuned` (settings of the submitted version). Run `python runner.py --help` for all options.
 
 ---
 
-## Using with your own data
+## Using the detector on your own data
 
 ```python
 import numpy as np
 from detector import TabularVAEDetector, StudentTCopulaSklar
 
-# X_train: inliers only (no labels needed)
-X_train = np.load("my_inliers.npy")
+X_train = np.load("my_inliers.npy")   # normal data only
 X_test  = np.load("my_test.npy")
 
-detector = TabularVAEDetector(
-    copula_model  = StudentTCopulaSklar(df=8.0),
-    score_mode    = "hybrid",
-    score_alpha   = 1.0,
-    score_gate_q  = 0.70,
-    latent_dim    = 8,
-    epoch_num     = 30,
-    contamination = 0.05,
-)
-
-detector.fit(X_train)
-scores = detector.decision_function(X_test)   # higher = more anomalous
-labels = detector.predict(X_test)             # 0 = normal, 1 = anomaly
+det = TabularVAEDetector(copula_model=StudentTCopulaSklar(df=8.0),
+                         score_mode="hybrid", score_alpha=1.0,   # ω
+                         score_gate_q=None,                      # no gate, as in the paper
+                         latent_dim=8)
+det.fit(X_train)
+scores = det.decision_function(X_test)   # higher = more anomalous
 ```
 
-For high-dimensional data (features > training inliers), wrap the copula:
-
-```python
-from detector import PCAReducedCopula, GaussianCopulaSklar
-
-copula = PCAReducedCopula(GaussianCopulaSklar(), n_components=16)
-```
-
----
-
-## Reproducibility notes
-
-- Refit phase uses seeds 0–19; Optuna cross-validation uses seeds (0, 1, 2).
-- VAE uses deterministic reconstruction `x̂ = f_θ(μ_z)` for copula fitting and scoring.
-- R estimated via Kendall τ (Student-t, skew-t) or Pearson ρ (Gaussian).
-- Statistical tests: two-sided Wilcoxon signed-rank with Holm-Bonferroni correction on AP and Recall@1%. Effect sizes: Cohen's *d_z* and rank-biserial correlation.
+The weight `score_alpha` (ω) should be selected on labelled data; with ω = 0 the score is the VAE reconstruction error. The constructor keeps the gate of the submitted version as its default (`score_gate_q=0.70`), so pass `score_gate_q=None` to obtain the score of the paper. For d > 64, wrap the copula as in the paper: `PCAReducedCopula(StudentTCopulaSklar(), n_components=p)`.
 
 ---
 
 ## Acknowledgements
 
-Developed at the Instituto de Matemática e Estatística, Universidade Federal da Bahia (IM/UFBA), as part of a Statistics undergraduate thesis advised by Prof. Dr. Paulo Henrique Ferreira da Silva.
-
-Generative AI tools were used for editorial assistance in code documentation. All methodological decisions, implementations, and experimental results are the authors' own.
+Developed at the Instituto de Matemática e Estatística, Universidade Federal da Bahia (IME/UFBA), as part of a Statistics undergraduate thesis advised by Prof. Dr. Paulo Henrique Ferreira da Silva. Generative AI tools were used for editorial assistance in code documentation; all methodological decisions, implementations and experimental results are the authors' own.

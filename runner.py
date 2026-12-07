@@ -1563,9 +1563,23 @@ def load_kddcup99(subset="SA", seed=42, test_size=0.30, subsample_frac=0.10):
 # LOADERS ADBENCH TABULARES
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _subsample_anomalies(X, y, target_rate, seed):
+    """Keep every inlier and a random subset of anomalies (fixed seed) so that the
+    anomaly rate equals target_rate. Used for Arrhythmia, as in the submitted version."""
+    y = np.asarray(y)
+    idx_in = np.flatnonzero(y == 0)
+    idx_an = np.flatnonzero(y == 1)
+    n_keep = int(round(target_rate * len(idx_in) / (1.0 - target_rate)))
+    if n_keep >= len(idx_an):
+        return X, y
+    rng = np.random.default_rng(seed)
+    keep = np.sort(np.concatenate([idx_in, rng.choice(idx_an, size=n_keep, replace=False)]))
+    return X[keep], y[keep]
+
+
 def _load_adbench_openml(name, openml_id, normal_label,
                           cache_key, test_size=0.30, seed=42,
-                          drop_cols=None):
+                          drop_cols=None, anomaly_rate=None, subsample_seed=42):
     """
     Generic loader for ADBench datasets via OpenML.
 
@@ -1625,6 +1639,11 @@ def _load_adbench_openml(name, openml_id, normal_label,
     X_df = X_df.replace([np.inf, -np.inf], np.nan)
     X    = X_df.values.astype(np.float32)
 
+    if anomaly_rate is not None:
+        X, y_bin = _subsample_anomalies(X, y_bin, anomaly_rate, subsample_seed)
+        rate = float(np.mean(y_bin))
+        print(f"[loader] {name}: anomalies subsampled (seed={subsample_seed}) "
+              f"-> n={len(y_bin)}, outlier_rate={rate:.4f}")
     print(f"[loader] {name}: shape={X.shape} | outlier_rate={rate:.4f}")
     X_inliers, X_test, y_test = _split_and_impute(X, y_bin, test_size, seed)
     print(f"[loader] {name}: inliers={X_inliers.shape} | test={X_test.shape} | "
@@ -1650,10 +1669,18 @@ def load_thyroid(seed=42, test_size=0.30):
                                  test_size=test_size, seed=seed)
 
 
+ARRHYTHMIA_ANOMALY_RATE = 0.146   # as in the submitted manuscript (n = 287); None = full binarization
+
+
 def load_arrhythmia(seed=42, test_size=0.30):
+    """Arrhythmia (OpenML 5): class 1 (normal, 245) = inlier, classes 2-16 = anomaly
+    (207, 45.8 %). The anomalies are randomly subsampled (fixed seed) to 14.6 %
+    (245 + 42 = 287 instances), as described in the submitted manuscript."""
     return _load_adbench_openml("Arrhythmia", 5, normal_label=1,
                                  cache_key="arrhythmia",
-                                 test_size=test_size, seed=seed)
+                                 test_size=test_size, seed=seed,
+                                 anomaly_rate=ARRHYTHMIA_ANOMALY_RATE,
+                                 subsample_seed=42)
 
 
 def load_satellite(seed=42, test_size=0.30):
